@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from contracts.ports import EmbeddingProvider, FileStore, GraphStore, LLMProvider, RelationalStore, VLMProvider, VectorStore
 from infrastructure.config import Settings, get_settings
+from infrastructure.local_storage import InMemoryRelationalStore, LocalFileStore
 from infrastructure.logging import configure_logging
 
 
@@ -31,5 +32,11 @@ class ApplicationContainer:
     def create(cls, settings: Settings | None = None) -> "ApplicationContainer":
         resolved_settings = settings or get_settings()
         configure_logging(resolved_settings)
-        return cls(settings=resolved_settings, dependencies=DependencyRegistry())
+        return cls(
+            settings=resolved_settings,
+            dependencies=DependencyRegistry(
+                relational_store=InMemoryRelationalStore(),
+                file_store=LocalFileStore(resolved_settings.file_store_root),
+            ),
+        )
 

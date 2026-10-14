@@ -7,6 +7,8 @@ WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY contracts ./contracts
 COPY infrastructure ./infrastructure
+COPY M1_Data_Ingestion ./M1_Data_Ingestion
+COPY M2_Multimodal_Extraction ./M2_Multimodal_Extraction
 RUN pip install --no-cache-dir .
 
 COPY . .

@@ -11,6 +11,7 @@ requires-python = ">=3.13"
 dependencies = [
     "celery>=5.6,<6",
     "fastapi>=0.118,<1",
+    "python-multipart>=0.0.20,<1",
     "pydantic>=2.11,<3",
     "pydantic-settings>=2.10,<3",
     "psycopg[binary]>=3.2,<4",
@@ -25,8 +26,9 @@ dev = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["contracts*", "infrastructure*"]
+include = ["contracts*", "infrastructure*", "M1_Data_Ingestion*", "M2_Multimodal_Extraction*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 addopts = "-q"

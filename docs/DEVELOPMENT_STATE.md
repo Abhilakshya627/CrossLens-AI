@@ -2,9 +2,9 @@
 
 ## Current phase
 
-**Phase 1 complete - awaiting human approval.** The repository audit and
-architecture baseline are complete, and the shared contract/infrastructure
-foundation is now implemented. M1 data ingestion has not begun.
+**Phase 2 in progress.** The shared contract/infrastructure foundation is
+implemented, M1 ingestion and the first M2 extraction slice are available for
+development use, and a local investor demo path is working.
 
 ## Completed work
 
@@ -22,7 +22,8 @@ foundation is now implemented. M1 data ingestion has not begun.
 - Added database-independent storage and provider protocols, environment
   settings, standard-library JSON logging, a health-only FastAPI composition
   root, and Celery bootstrap with no business tasks.
-- Added Docker/Compose development definitions and eight foundation tests.
+- Added Docker/Compose development definitions, local storage adapters, and M1
+  ingestion tests.
 
 ## Current implementation state
 
@@ -30,10 +31,12 @@ foundation is now implemented. M1 data ingestion has not begun.
 | --- | --- |
 | Shared contracts | Implemented as versioned Pydantic DTOs and public protocols |
 | Infrastructure/configuration | Implemented; storage/model adapters intentionally deferred |
-| M1-M10 | Not started |
-| Frontend | Not started |
+| M1 Data Ingestion | Local validation, preservation, registration, and idempotent jobs implemented |
+| M2 Multimodal Extraction | Initial TXT/CSV extraction slice implemented; PDF/DOCX/XLSX/image parsers and OCR deferred |
+| M3-M10 | Not started |
+| Frontend | Working local Evidence Desk demo for TXT/CSV source inspection |
 | Data stores and local AI | Compose definitions/configuration only; not provisioned or selected |
-| Public programmatic interfaces | Contract schemas, storage/provider ports, health API, and Celery factory |
+| Public programmatic interfaces | Contract schemas, storage/provider ports, health and M1 APIs, and Celery factory |
 
 ## Architecture decisions recorded
 
@@ -65,7 +68,7 @@ foundation is now implemented. M1 data ingestion has not begun.
 - A visual PDF-render attempt was made but the available Poppler renderer failed
   to resolve a path and the bundled Python runtime lacks PyMuPDF. The text
   extraction was successful; no PDF artifact was produced or altered.
-- `python -m pytest`: **8 passed**.
+- `python -m pytest`: **13 passed**.
 - `python -m compileall -q contracts infrastructure`: passed.
 - All contract modules import successfully.
 - `docker compose --env-file .env.example --profile app config --quiet`:
@@ -75,8 +78,9 @@ foundation is now implemented. M1 data ingestion has not begun.
 
 ## Known limitations and risks
 
-- No concrete storage, OCR, local-model, or AI-provider adapter exists yet;
-  Phase 1 only defines their ports and configuration.
+- Production relational, graph, vector, OCR, local-model, and AI-provider
+  adapters do not exist yet; development ingestion uses in-memory metadata and
+  a local filesystem store.
 - Docker live integration cannot be verified until the local Docker daemon is
   started.
 - Hardware capability could not be reliably identified by the current probe;
@@ -87,12 +91,17 @@ foundation is now implemented. M1 data ingestion has not begun.
   profiles and adapter-level testing.
 - The architecture documents are proposals, not validated runtime behaviour.
 
-## Next gated step
+## Demo path and next step
 
-On approval, begin **Phase 2: M1 Data Ingestion**. It will implement only file
-validation, MIME detection, hashing, versioned source registration, original
-file preservation, idempotent processing-job creation, and status contracts;
-it will not perform document understanding.
+Run `uvicorn infrastructure.api.app:create_app --factory --reload`, open
+`http://127.0.0.1:8000/`, click **Load a sample claim**, and upload it. The demo
+shows preserved source metadata and line-level evidence fragments. TXT and CSV
+are complete; other accepted file types are preserved and reported as partial
+until their parser or OCR adapter is configured.
+
+Next, finish focused M2 adapter tests and add the first reviewed knowledge
+normalization slice while keeping the demo path stable for the 18 October
+investor presentation.
 
 ## Pending decisions requiring human input before broad implementation
 

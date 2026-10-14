@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CrossLens Evidence Desk</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div class="brand"><span class="brand-mark">C</span><span>CrossLens</span></div>
+      <div class="status"><span class="status-dot"></span> Demo-ready local build</div>
+    </header>
+
+    <section class="intro">
+      <p class="eyebrow">Evidence intelligence / workspace</p>
+      <h1>Read the source before you trust the answer.</h1>
+      <p class="lede">Upload a source file, preserve its original bytes, and inspect the extracted evidence with its location intact.</p>
+    </section>
+
+    <section class="workspace" aria-label="Evidence workspace">
+      <aside class="panel intake-panel">
+        <div class="panel-heading"><span class="step">01</span><h2>Bring in a source</h2></div>
+        <form id="upload-form">
+          <label class="dropzone" for="file-input" id="dropzone">
+            <input id="file-input" name="file" type="file" accept=".txt,.csv,.pdf,.docx,.xlsx,.png,.jpg,.jpeg" required>
+            <span class="upload-icon">+</span>
+            <strong id="file-label">Choose a file</strong>
+            <small>TXT and CSV are extraction-ready in this local build</small>
+            <button class="demo-button" id="demo-button" type="button">Load a sample claim</button>
+          </label>
+          <label>Workspace <input id="workspace" value="demo-workspace" required></label>
+          <label>Display name <input id="display-name" placeholder="e.g. Claim statement" required></label>
+          <label>Document kind
+            <select id="kind" required>
+              <option value="txt">Text</option><option value="csv">CSV</option>
+              <option value="pdf">PDF</option><option value="docx">DOCX</option>
+              <option value="xlsx">XLSX</option><option value="png">PNG</option>
+              <option value="jpg">JPG</option><option value="jpeg">JPEG</option>
+            </select>
+          </label>
+          <button class="primary" type="submit"><span>Upload source</span><span>→</span></button>
+          <p class="form-message" id="upload-message" role="status"></p>
+        </form>
+      </aside>
+
+      <section class="panel evidence-panel">
+        <div class="panel-heading"><span class="step">02</span><h2>Inspect evidence</h2><span class="count" id="fragment-count">0 fragments</span></div>
+        <div class="empty-state" id="empty-state"><div class="empty-glyph">⌁</div><h3>Your evidence will appear here</h3><p>Upload a TXT or CSV source to create location-aware fragments.</p></div>
+        <div class="document-summary hidden" id="document-summary"></div>
+        <div class="fragments" id="fragments"></div>
+      </section>
+    </section>
+
+    <footer><span>Preserved originals</span><span>Source-linked extraction</span><span>Human review stays in the loop</span></footer>
+  </main>
+  <script src="/app.js" defer></script>
+</body>
+</html>
