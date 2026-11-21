@@ -1,0 +1,128 @@
+# Dependency and environment setup
+
+This guide separates dependencies needed by the verified local application
+from infrastructure in the long-term architecture. Installation status below
+was inspected on **2026-11-21**. It describes this development machine only;
+it does not claim that dependencies are installed on another machine.
+
+## Current local application — required now
+
+| Dependency | Purpose | Status observed | Windows setup / verification |
+|---|---|---|---|
+| Python | Application runtime | Python 3.15.2 is used by the workspace `venv`; tests and app imports ran there | Install from [python.org](https://www.python.org/downloads/windows/). Create `.venv` with `py -m venv .venv`; verify `python --version` |
+| PyMuPDF (`pymupdf`) | PDF page/text/image extraction | 1.28.2 installed; real-PDF tests passed | Installed by `python -m pip install -r requirements.txt`; verify `python -c "import pymupdf; print(pymupdf.__doc__)"` |
+| pdfplumber | PDF table extraction | 0.11.10 installed; PDF workflow tests passed | Installed by `requirements.txt`; verify `python -c "import pdfplumber; print(pdfplumber.__version__)"` |
+| pandas | Existing project dependency; not used by the new API path | 3.1.1 installed | Keep while existing scripts need it; reassess before removal |
+| Pillow | Existing project dependency; not used directly by the current API path | 13.0.0 installed | Keep while existing scripts need it; reassess before removal |
+| requests | Ollama HTTP client | 2.34.2 installed | Installed by `requirements.txt`; verify `python -c "import requests; print(requests.__version__)"` |
+| SQLite with FTS5 | Structured records, full-text index, persisted vectors | Python SQLite FTS5 creation test passed | Bundled with Python; verify with `python -c "import sqlite3; c=sqlite3.connect(':memory:'); c.execute('create virtual table t using fts5(x)'); print(sqlite3.sqlite_version)"` |
+| Browser | Access the static UI | No Node.js frontend build is required; the UI is served by Python | Start `python -m crosslens.api`; open `http://127.0.0.1:8000` |
+
+`requirements.txt` currently has unpinned package names. A lockfile and tested
+version matrix have not been added. Python 3.15.2 is the only runtime verified
+in this workspace; the minimum supported Python version is not yet declared.
+
+## Ollama and models — required for generated answers
+
+| Dependency | Purpose | Status observed | Setup / verification |
+|---|---|---|---|
+| Ollama for Windows | Local chat and embedding model serving | CLI 0.40.16 installed; `ollama list` succeeded | Install from [ollama.com/download/windows](https://ollama.com/download/windows); verify `ollama --version` |
+| `qwen3.5:4b` | Default chat, structured generation, and verification explanation | Present locally; a real structured JSON request succeeded with `think: false` | `ollama pull qwen3.5:4b`; verify `ollama show qwen3.5:4b` |
+| `nomic-embed-text:latest` | Dedicated retrieval embeddings | Present locally; real `/api/embed` returned 768 finite dimensions | `ollama pull nomic-embed-text`; verify `ollama show nomic-embed-text` |
+| `llava` | Future vision-language analysis | Not present in the observed `ollama list`; not used by the app | Do not download until a visual workflow and capability test are implemented |
+
+`OLLAMA_THINK=false` is the default for Qwen-family structured output. A direct
+probe with a small generation budget and thinking enabled produced empty visible
+content; disabling the thinking channel returned valid JSON. Set
+`OLLAMA_THINK=true` only when testing a model/workload that benefits from
+thinking output. The client omits the option for non-Qwen models unless supplied
+explicitly in code.
+
+The first `/api/tags` HTTP probe timed out at three seconds; a later request
+completed, and direct embedding and Qwen JSON generation probes succeeded. This
+is evidence that the models and API worked at the time of the longer probes,
+not a guarantee the daemon is always available.
+
+A separate real-service workflow also processed a temporary PDF, generated a
+stored embedding, returned a Qwen answer with a source-page citation, and
+verified a verbatim sentence. This is a smoke test, not a model-quality
+benchmark.
+
+## Optional developer and deployment tools
+
+| Tool | Purpose | Status observed | Required now? |
+|---|---|---|---|
+| Git for Windows | Version control/checkpoints | `git` was not on PATH and this workspace did not report as a Git repository | Not required to run the app; recommended before future source changes. Install from [git-scm.com](https://git-scm.com/download/win), then verify `git --version` |
+| Node.js | Frontend tooling if a build-based framework is later adopted | `node` was not on PATH | Not required for the current static frontend. Install from [nodejs.org](https://nodejs.org/en/download) only if a frontend toolchain is introduced |
+| Docker Desktop | Optional local service orchestration | `docker --version` succeeded (29.9.3); daemon status was not tested | Not required by the current app. Install from [Docker Desktop for Windows](https://docs.docker.com/desktop/setup/install/windows-install/) if needed |
+
+## Target architecture candidates — not installed or required now
+
+The master directive proposes PostgreSQL, ChromaDB, and Neo4j. They are not wired
+into the current services, and this environment inventory found no `psql` or
+`neo4j` CLI and no `psycopg`, `chromadb`, or `neo4j` Python package. **Do not
+install these just to start the current application.** Introduce each only with
+a migration plan, backups, integration tests, and a clear operational need.
+
+| Candidate | Future purpose | Current status | Official source / eventual verification |
+|---|---|---|---|
+| PostgreSQL | Multi-user relational records and transactions | Not installed/configured | [PostgreSQL Windows downloads](https://www.postgresql.org/download/windows/); later verify `psql --version` and a connection |
+| Psycopg | Python PostgreSQL driver | Not installed | [Psycopg installation](https://www.psycopg.org/install/); later verify import and integration tests |
+| ChromaDB | Persistent semantic vector index | Not installed or integrated | [Chroma documentation](https://docs.trychroma.com/); later verify persistence/restart retrieval and Recall@K |
+| Neo4j | Typed evidence graph and graph traversal | Not installed or integrated | [Neo4j downloads](https://neo4j.com/download/); later verify driver connectivity and graph provenance tests |
+| OCR/Tesseract, OpenCV, DOCX/Excel parsers | Scanned-page, visual, DOCX, and spreadsheet workflows | Not installed; no such ingestion path is currently implemented | Evaluate per format and sample corpus before adding; add test fixtures and cite original page/cell locations |
+| FastAPI/ASGI server | Optional typed/production API replacement | Not installed or used | The current API is Python standard library; evaluate only if API growth justifies migration |
+
+Do not install PostgreSQL, ChromaDB, Neo4j, Redis, or a task queue as a bundle.
+Each adds configuration, patching, backups, resource use, and failure modes. The
+architecture roadmap in `ARCHITECTURE.md` sequences them behind concrete
+feature and scale requirements.
+
+## Fresh Windows setup
+
+From the project directory, create an isolated environment and install only
+declared Python dependencies:
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+python -m unittest -v
+```
+
+Install Ollama from the official Windows installer, start it, then fetch the
+two currently configured models:
+
+```powershell
+ollama pull qwen3.5:4b
+ollama pull nomic-embed-text
+ollama list
+```
+
+Copy `.env.example` as a reference and set the variables in the launching shell.
+The application does not auto-load `.env` files and no dotenv dependency is
+installed. Example:
+
+```powershell
+$env:CROSSLENS_DATA_DIR = ".\data"
+$env:CROSSLENS_PROCESSED_DIR = ".\data\processed_documents"
+$env:CROSSLENS_DATABASE = ".\data\crosslens.sqlite3"
+$env:OLLAMA_BASE_URL = "http://localhost:11434"
+$env:OLLAMA_MODEL = "qwen3.5:4b"
+$env:OLLAMA_EMBEDDING_MODEL = "nomic-embed-text"
+$env:OLLAMA_THINK = "false"
+python -m crosslens.api
+```
+
+Verify the app at `http://127.0.0.1:8000`. Check Ollama separately with
+`ollama list`; the application health route reports configured names and
+database counts but does not probe model readiness.
+
+## Dependency changes
+
+Before adding a package, document its role, compatibility, license, resource
+requirements, and fallback behavior. Update `requirements.txt`, run the
+appropriate install and focused tests, then update this guide. Do not claim a
+service or package has been installed unless its version and operational check
+were observed.
