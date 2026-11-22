@@ -6,12 +6,26 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .repositories.interfaces import (
+    ConversationRepository,
+    DocumentRepository,
+    KnowledgeGraphRepository,
+    VectorRepository,
+    VerificationRepository,
+)
+
 
 def utc_now():
     return datetime.now(timezone.utc).isoformat()
 
 
-class Store:
+class Store(
+    DocumentRepository,
+    VectorRepository,
+    KnowledgeGraphRepository,
+    VerificationRepository,
+    ConversationRepository,
+):
     """SQLite persistence for documents, chunks, conversations, and evidence."""
 
     def __init__(self, database_path):
@@ -39,8 +53,16 @@ class Store:
             connection.execute("PRAGMA journal_mode = WAL")
             connection.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS conversations (
+                    id TEXT PRIMARY KEY,
+                    title TEXT,
+                    status TEXT NOT NULL DEFAULT 'ACTIVE',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS documents (
                     id TEXT PRIMARY KEY,
+                    conversation_id TEXT REFERENCES conversations(id) ON DELETE CASCADE,
                     filename TEXT NOT NULL,
                     status TEXT NOT NULL,
                     created_at TEXT NOT NULL,
@@ -71,11 +93,6 @@ class Store:
                     created_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS evidence_document_id ON evidence(document_id);
-                CREATE TABLE IF NOT EXISTS conversations (
-                    id TEXT PRIMARY KEY,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
                 CREATE TABLE IF NOT EXISTS messages (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
@@ -84,8 +101,87 @@ class Store:
                     citations_json TEXT NOT NULL DEFAULT '[]',
                     created_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS facts (
+                    id TEXT PRIMARY KEY,
+                    document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                    chunk_id TEXT NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
+                    statement TEXT NOT NULL,
+                    evidence_quote TEXT NOT NULL,
+                    category TEXT,
+                    validation_status TEXT NOT NULL DEFAULT 'verified_quote',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS facts_document_id ON facts(document_id);
+                CREATE TABLE IF NOT EXISTS claims (
+                    id TEXT PRIMARY KEY,
+                    document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                    chunk_id TEXT NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
+                    statement TEXT NOT NULL,
+                    evidence_quote TEXT NOT NULL,
+                    validation_status TEXT NOT NULL DEFAULT 'verified_quote',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS claims_document_id ON claims(document_id);
+                CREATE TABLE IF NOT EXISTS entities (
+                    id TEXT PRIMARY KEY,
+                    document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                    chunk_id TEXT NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    entity_type TEXT NOT NULL,
+                    evidence_quote TEXT NOT NULL,
+                    validation_status TEXT NOT NULL DEFAULT 'verified_quote',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS entities_document_id ON entities(document_id);
+                CREATE TABLE IF NOT EXISTS evidence_relations (
+                    id TEXT PRIMARY KEY,
+                    document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                    source_id TEXT NOT NULL,
+                    source_type TEXT NOT NULL,
+                    relation TEXT NOT NULL,
+                    target_id TEXT NOT NULL,
+                    target_type TEXT NOT NULL,
+                    evidence_quote TEXT,
+                    validation_status TEXT NOT NULL DEFAULT 'verified_quote',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS evidence_relations_doc ON evidence_relations(document_id);
+                CREATE TABLE IF NOT EXISTS verifications (
+                    id TEXT PRIMARY KEY,
+                    claim TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    reasoning TEXT NOT NULL,
+                    supporting_json TEXT NOT NULL DEFAULT '[]',
+                    contradicting_json TEXT NOT NULL DEFAULT '[]',
+                    qualifying_json TEXT NOT NULL DEFAULT '[]',
+                    missing_json TEXT NOT NULL DEFAULT '[]',
+                    document_ids_json TEXT NOT NULL DEFAULT '[]',
+                    deterministic_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS verifications_created ON verifications(created_at DESC);
                 """
             )
+            try:
+                connection.execute("ALTER TABLE conversations ADD COLUMN title TEXT")
+            except Exception:
+                pass
+            try:
+                connection.execute("ALTER TABLE conversations ADD COLUMN status TEXT NOT NULL DEFAULT 'ACTIVE'")
+            except Exception:
+                pass
+            try:
+                connection.execute("ALTER TABLE documents ADD COLUMN conversation_id TEXT REFERENCES conversations(id) ON DELETE CASCADE")
+            except Exception:
+                pass
+            try:
+                connection.execute("CREATE INDEX IF NOT EXISTS documents_conversation_id ON documents(conversation_id)")
+            except Exception:
+                pass
+            try:
+                connection.execute("ALTER TABLE verifications ADD COLUMN deterministic_json TEXT NOT NULL DEFAULT '{}'")
+            except Exception:
+                pass
             connection.execute(
                 """
                 CREATE VIRTUAL TABLE IF NOT EXISTS chunk_search
@@ -93,15 +189,23 @@ class Store:
                 """
             )
 
-    def create_document(self, document_id, filename):
+    def create_document(self, document_id, filename, conversation_id=None):
         now = utc_now()
         with self._connect() as connection:
+            if conversation_id:
+                connection.execute(
+                    """
+                    INSERT OR IGNORE INTO conversations(id, title, status, created_at, updated_at)
+                    VALUES (?, ?, 'ACTIVE', ?, ?)
+                    """,
+                    (conversation_id, f"Consultation on {filename}", now, now)
+                )
             connection.execute(
                 """
-                INSERT INTO documents(id, filename, status, created_at, updated_at)
-                VALUES (?, ?, 'processing', ?, ?)
+                INSERT INTO documents(id, filename, status, conversation_id, created_at, updated_at)
+                VALUES (?, ?, 'processing', ?, ?, ?)
                 """,
-                (document_id, filename, now, now)
+                (document_id, filename, conversation_id, now, now)
             )
 
     def update_document(
@@ -188,16 +292,28 @@ class Store:
                     )
                 )
 
-    def list_documents(self):
+    def list_documents(self, conversation_id=None):
         with self._connect() as connection:
-            rows = connection.execute(
-                """
-                SELECT d.*,
-                       (SELECT COUNT(*) FROM chunks c WHERE c.document_id = d.id) AS chunk_count
-                FROM documents d
-                ORDER BY d.created_at DESC
-                """
-            ).fetchall()
+            if conversation_id is not None:
+                rows = connection.execute(
+                    """
+                    SELECT d.*,
+                           (SELECT COUNT(*) FROM chunks c WHERE c.document_id = d.id) AS chunk_count
+                    FROM documents d
+                    WHERE d.conversation_id = ?
+                    ORDER BY d.created_at DESC
+                    """,
+                    (conversation_id,)
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    """
+                    SELECT d.*,
+                           (SELECT COUNT(*) FROM chunks c WHERE c.document_id = d.id) AS chunk_count
+                    FROM documents d
+                    ORDER BY d.created_at DESC
+                    """
+                ).fetchall()
         return [self._document_dict(row) for row in rows]
 
     def get_document(self, document_id):
@@ -243,7 +359,15 @@ class Store:
         result.pop("embedding_json", None)
         return result
 
-    def search(self, query, *, document_ids=None, query_embedding=None, limit=8):
+    def search(
+        self,
+        query,
+        *,
+        conversation_id=None,
+        document_ids=None,
+        query_embedding=None,
+        limit=8
+    ):
         terms = list(dict.fromkeys(
             word.casefold()
             for word in re.findall(r"[^\W_]+", query, flags=re.UNICODE)
@@ -252,7 +376,20 @@ class Store:
         if not terms:
             return [], "none"
 
-        filters = tuple(document_ids or ())
+        if conversation_id:
+            conv_docs = self.list_documents(conversation_id=conversation_id)
+            conv_doc_ids = {d["id"] for d in conv_docs}
+            if not conv_doc_ids:
+                return [], "none"
+            if document_ids:
+                filters = tuple(did for did in document_ids if did in conv_doc_ids)
+                if not filters:
+                    return [], "none"
+            else:
+                filters = tuple(conv_doc_ids)
+        else:
+            filters = tuple(document_ids or ())
+
         lexical = []
         match = " OR ".join(f'"{term}"*' for term in terms)
         with self._connect() as connection:
@@ -339,13 +476,17 @@ class Store:
         second_norm = math.sqrt(sum(value * value for value in second))
         return dot / (first_norm * second_norm) if first_norm and second_norm else 0.0
 
-    def create_conversation(self, conversation_id):
+    def create_conversation(self, conversation_id, title=None):
         now = utc_now()
         with self._connect() as connection:
             connection.execute(
-                "INSERT INTO conversations(id, created_at, updated_at) VALUES (?, ?, ?)",
-                (conversation_id, now, now)
+                """
+                INSERT INTO conversations(id, title, status, created_at, updated_at)
+                VALUES (?, ?, 'ACTIVE', ?, ?)
+                """,
+                (conversation_id, title or "New Consultation", now, now)
             )
+        return self.get_conversation(conversation_id)
 
     def conversation_exists(self, conversation_id):
         with self._connect() as connection:
@@ -353,6 +494,41 @@ class Store:
                 "SELECT 1 FROM conversations WHERE id = ?",
                 (conversation_id,)
             ).fetchone() is not None
+
+    def rename_conversation(self, conversation_id, title):
+        now = utc_now()
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
+                (title.strip(), now, conversation_id)
+            )
+            return cursor.rowcount > 0
+
+    def set_conversation_status(self, conversation_id, status):
+        now = utc_now()
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE conversations SET status = ?, updated_at = ? WHERE id = ?",
+                (status, now, conversation_id)
+            )
+
+    def get_conversation(self, conversation_id):
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT c.id, c.title, c.status, c.created_at, c.updated_at,
+                       (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count,
+                       (SELECT COUNT(*) FROM documents d WHERE d.conversation_id = c.id) AS document_count
+                FROM conversations c
+                WHERE c.id = ?
+                """,
+                (conversation_id,)
+            ).fetchone()
+        if not row:
+            return None
+        res = dict(row)
+        res["documents"] = self.list_documents(conversation_id=conversation_id)
+        return res
 
     def add_message(self, conversation_id, role, content, citations=None):
         now = utc_now()
@@ -395,7 +571,233 @@ class Store:
             for row in reversed(rows)
         ]
 
-    def get_evidence_graph(self, document_ids=None):
+    def list_conversations(self, limit=50):
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT c.id, c.title, c.status, c.created_at, c.updated_at,
+                       (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count,
+                       (SELECT COUNT(*) FROM documents d WHERE d.conversation_id = c.id) AS document_count,
+                       (SELECT m.content FROM messages m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1) AS last_message
+                FROM conversations c
+                WHERE c.status != 'DELETING'
+                ORDER BY c.updated_at DESC
+                LIMIT ?
+                """,
+                (limit,)
+            ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "title": row["title"] or "New Consultation",
+                "status": row["status"] or "ACTIVE",
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+                "message_count": row["message_count"],
+                "document_count": row["document_count"],
+                "last_message": row["last_message"] or ""
+            }
+            for row in rows
+        ]
+
+    def delete_conversation(self, conversation_id):
+        with self._connect() as connection:
+            connection.execute(
+                """
+                DELETE FROM chunk_search
+                WHERE document_id IN (SELECT id FROM documents WHERE conversation_id = ?)
+                """,
+                (conversation_id,)
+            )
+            cursor = connection.execute(
+                "DELETE FROM conversations WHERE id = ?",
+                (conversation_id,)
+            )
+            return cursor.rowcount > 0
+
+    def add_extracted_knowledge(self, document_id, knowledge):
+        now = utc_now()
+        with self._connect() as connection:
+            # Add facts
+            for index, item in enumerate(knowledge.get("facts", []), start=1):
+                fact_id = f"{document_id}_F{index}"
+                connection.execute(
+                    """
+                    INSERT OR REPLACE INTO facts(
+                        id, document_id, chunk_id, statement, evidence_quote,
+                        category, validation_status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        fact_id,
+                        document_id,
+                        item.get("chunk_id", f"{document_id}_P1_C1"),
+                        item.get("statement", ""),
+                        item.get("evidence_quote", ""),
+                        item.get("category", "general"),
+                        item.get("validation_status", "verified_quote"),
+                        now
+                    )
+                )
+
+            # Add claims
+            for index, item in enumerate(knowledge.get("claims", []), start=1):
+                claim_id = f"{document_id}_CLM{index}"
+                connection.execute(
+                    """
+                    INSERT OR REPLACE INTO claims(
+                        id, document_id, chunk_id, statement, evidence_quote,
+                        validation_status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        claim_id,
+                        document_id,
+                        item.get("chunk_id", f"{document_id}_P1_C1"),
+                        item.get("statement", ""),
+                        item.get("evidence_quote", ""),
+                        item.get("validation_status", "verified_quote"),
+                        now
+                    )
+                )
+
+            # Add entities
+            for index, item in enumerate(knowledge.get("entities", []), start=1):
+                entity_id = f"{document_id}_ENT{index}"
+                connection.execute(
+                    """
+                    INSERT OR REPLACE INTO entities(
+                        id, document_id, chunk_id, name, entity_type,
+                        evidence_quote, validation_status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        entity_id,
+                        document_id,
+                        item.get("chunk_id", f"{document_id}_P1_C1"),
+                        item.get("name", ""),
+                        item.get("entity_type", "entity"),
+                        item.get("evidence_quote", ""),
+                        item.get("validation_status", "verified_quote"),
+                        now
+                    )
+                )
+
+            # Add relationships
+            for index, item in enumerate(knowledge.get("relationships", []), start=1):
+                rel_id = f"{document_id}_REL{index}"
+                connection.execute(
+                    """
+                    INSERT OR REPLACE INTO evidence_relations(
+                        id, document_id, source_id, source_type, relation,
+                        target_id, target_type, evidence_quote, validation_status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        rel_id,
+                        document_id,
+                        item.get("source_id", document_id),
+                        item.get("source_type", "document"),
+                        item.get("relation", "RELATES_TO"),
+                        item.get("target_id", ""),
+                        item.get("target_type", "entity"),
+                        item.get("evidence_quote", ""),
+                        item.get("validation_status", "verified_quote"),
+                        now
+                    )
+                )
+
+    def get_document_knowledge(self, document_id):
+        with self._connect() as connection:
+            facts = [
+                dict(row) for row in connection.execute(
+                    "SELECT * FROM facts WHERE document_id = ? ORDER BY id",
+                    (document_id,)
+                ).fetchall()
+            ]
+            claims = [
+                dict(row) for row in connection.execute(
+                    "SELECT * FROM claims WHERE document_id = ? ORDER BY id",
+                    (document_id,)
+                ).fetchall()
+            ]
+            entities = [
+                dict(row) for row in connection.execute(
+                    "SELECT * FROM entities WHERE document_id = ? ORDER BY id",
+                    (document_id,)
+                ).fetchall()
+            ]
+            relationships = [
+                dict(row) for row in connection.execute(
+                    "SELECT * FROM evidence_relations WHERE document_id = ? ORDER BY id",
+                    (document_id,)
+                ).fetchall()
+            ]
+        return {
+            "facts": facts,
+            "claims": claims,
+            "entities": entities,
+            "relationships": relationships
+        }
+
+    def save_verification(self, record):
+        now = utc_now()
+        det_analysis = record.get("deterministic_analysis")
+        det_json = json.dumps(det_analysis, ensure_ascii=False) if det_analysis else "{}"
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT OR REPLACE INTO verifications(
+                    id, claim, status, reasoning, supporting_json,
+                    contradicting_json, qualifying_json, missing_json,
+                    document_ids_json, deterministic_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.get("id") or record.get("verification_id") or f"VER_{utc_now()}",
+                    record.get("claim", ""),
+                    record.get("status", "REQUIRES HUMAN REVIEW"),
+                    record.get("reasoning", ""),
+                    json.dumps(record.get("supporting_evidence", []), ensure_ascii=False),
+                    json.dumps(record.get("contradicting_evidence", []), ensure_ascii=False),
+                    json.dumps(record.get("qualifying_evidence", []), ensure_ascii=False),
+                    json.dumps(record.get("missing_information", []), ensure_ascii=False),
+                    json.dumps(record.get("document_ids", []), ensure_ascii=False),
+                    det_json,
+                    now
+                )
+            )
+
+    def list_verifications(self, limit=50):
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM verifications
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (limit,)
+            ).fetchall()
+        results = []
+        for row in rows:
+            item = dict(row)
+            item["supporting_evidence"] = json.loads(item.pop("supporting_json"))
+            item["contradicting_evidence"] = json.loads(item.pop("contradicting_json"))
+            item["qualifying_evidence"] = json.loads(item.pop("qualifying_json"))
+            item["missing_information"] = json.loads(item.pop("missing_json"))
+            item["document_ids"] = json.loads(item.pop("document_ids_json"))
+            raw_det = item.pop("deterministic_json", None)
+            item["deterministic_analysis"] = json.loads(raw_det) if raw_det and raw_det != "{}" else None
+            results.append(item)
+        return results
+
+    def get_evidence_graph(
+        self,
+        document_ids=None,
+        include_entities=True,
+        include_facts=True,
+        include_claims=True
+    ):
         filters = tuple(document_ids or ())
         with self._connect() as connection:
             documents = connection.execute(
@@ -403,20 +805,57 @@ class Store:
             ).fetchall()
             evidence = connection.execute(
                 """
-                SELECT e.id, e.document_id, e.quote, e.evidence_type,
+                SELECT e.id, e.document_id, e.chunk_id, e.quote, e.evidence_type,
                        e.page_number, e.section_heading, d.filename
                 FROM evidence e JOIN documents d ON d.id = e.document_id
                 ORDER BY e.document_id, e.page_number, e.id
                 """
             ).fetchall()
+            entities_rows = connection.execute(
+                """
+                SELECT id, document_id, chunk_id, name, entity_type, evidence_quote
+                FROM entities
+                ORDER BY id
+                """
+            ).fetchall() if include_entities else []
+            facts_rows = connection.execute(
+                """
+                SELECT id, document_id, chunk_id, statement, evidence_quote, category
+                FROM facts
+                ORDER BY id
+                """
+            ).fetchall() if include_facts else []
+            claims_rows = connection.execute(
+                """
+                SELECT id, document_id, chunk_id, statement, evidence_quote
+                FROM claims
+                ORDER BY id
+                """
+            ).fetchall() if include_claims else []
+            relations_rows = connection.execute(
+                """
+                SELECT id, document_id, source_id, source_type, relation,
+                       target_id, target_type, evidence_quote
+                FROM evidence_relations
+                ORDER BY id
+                """
+            ).fetchall()
+
         if filters:
             documents = [row for row in documents if row["id"] in filters]
             evidence = [row for row in evidence if row["document_id"] in filters]
+            entities_rows = [row for row in entities_rows if row["document_id"] in filters]
+            facts_rows = [row for row in facts_rows if row["document_id"] in filters]
+            claims_rows = [row for row in claims_rows if row["document_id"] in filters]
+            relations_rows = [row for row in relations_rows if row["document_id"] in filters]
+
         nodes = [
             {"id": row["id"], "type": "document", "label": row["filename"]}
             for row in documents
         ]
         edges = []
+
+        # Add source passage nodes
         for row in evidence:
             nodes.append({
                 "id": row["id"],
@@ -433,6 +872,63 @@ class Store:
                 "target": row["id"],
                 "type": "CONTAINS"
             })
+
+        # Add entity nodes
+        for row in entities_rows:
+            nodes.append({
+                "id": row["id"],
+                "type": "entity",
+                "label": f"{row['name']} ({row['entity_type']})",
+                "entity_name": row["name"],
+                "entity_type": row["entity_type"],
+                "document_id": row["document_id"],
+                "evidence_quote": row["evidence_quote"]
+            })
+            edges.append({
+                "source": row["chunk_id"],
+                "target": row["id"],
+                "type": "MENTIONS"
+            })
+
+        # Add fact nodes
+        for row in facts_rows:
+            nodes.append({
+                "id": row["id"],
+                "type": "fact",
+                "label": row["statement"][:120],
+                "category": row["category"],
+                "document_id": row["document_id"],
+                "evidence_quote": row["evidence_quote"]
+            })
+            edges.append({
+                "source": row["chunk_id"],
+                "target": row["id"],
+                "type": "ASSERTS"
+            })
+
+        # Add claim nodes
+        for row in claims_rows:
+            nodes.append({
+                "id": row["id"],
+                "type": "claim",
+                "label": row["statement"][:120],
+                "document_id": row["document_id"],
+                "evidence_quote": row["evidence_quote"]
+            })
+            edges.append({
+                "source": row["chunk_id"],
+                "target": row["id"],
+                "type": "ASSERTS"
+            })
+
+        # Add custom evidence relationships
+        for row in relations_rows:
+            edges.append({
+                "source": row["source_id"],
+                "target": row["target_id"],
+                "type": row["relation"]
+            })
+
         return {"nodes": nodes, "edges": edges}
 
     def delete_document(self, document_id):
@@ -451,4 +947,13 @@ class Store:
         with self._connect() as connection:
             documents = connection.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
             chunks = connection.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
-        return {"documents": documents, "chunks": chunks}
+            facts = connection.execute("SELECT COUNT(*) FROM facts").fetchone()[0]
+            entities = connection.execute("SELECT COUNT(*) FROM entities").fetchone()[0]
+            verifications = connection.execute("SELECT COUNT(*) FROM verifications").fetchone()[0]
+        return {
+            "documents": documents,
+            "chunks": chunks,
+            "facts": facts,
+            "entities": entities,
+            "verifications": verifications
+        }

@@ -21,6 +21,7 @@ class Settings:
     llm_model: str
     embedding_model: str
     max_upload_bytes: int
+    vision_model: str = "qwen3.5:4b"
 
     @classmethod
     def from_environment(cls):
@@ -58,5 +59,6 @@ class Settings:
                 "OLLAMA_EMBEDDING_MODEL",
                 "nomic-embed-text"
             ),
-            max_upload_bytes=max_upload_bytes
+            max_upload_bytes=max_upload_bytes,
+            vision_model=os.getenv("OLLAMA_VISION_MODEL") or os.getenv("OLLAMA_MODEL", "qwen3.5:4b")
         )

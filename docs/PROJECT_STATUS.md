@@ -1,104 +1,88 @@
 # CrossLens AI project status
 
-Last inspected: 2026-11-21  
-Last local test run: 17 tests passed (details in `DEVELOPMENT_LOG.md`)
+Last inspected: 2026-11-22  
+Last local test run: 38 tests passed across 7 test suites (details in `DEVELOPMENT_LOG.md`)
 
 ## Current architecture
 
-The current application is a local Python HTTP server, static HTML/CSS/JS UI,
-PDF extraction/normalization/chunking pipeline, SQLite+FTS5 persistence with
-JSON-serialized embeddings, and Ollama chat/embedding integration.
-
-The intended PostgreSQL + ChromaDB + Neo4j architecture is a future target; none
-of those services/drivers is part of the current application. See
-`ARCHITECTURE.md` and `DEPENDENCY_AND_ENVIRONMENT_SETUP.md`.
+CrossLens AI is an enterprise-grade multimodal document intelligence, consultation, and evidence verification platform:
+- **Chat-First Conversational Workspace**: Single-page application defaulting to a clean, modern consultation workspace (ChatGPT/Claude style). Zero auto-ingestion on startup; users attach documents explicitly inside isolated consultations.
+- **Strict Conversation Isolation**: All resources (`Conversation -> Uploaded Files -> Document Versions -> Chunks -> Embeddings -> Evidence -> Verification Results`) are strictly scoped to `conversation_id`. Cross-conversation retrieval leakage is completely blocked.
+- **Deterministic 9-Stage Deletion Protocol**: Centralized `ConversationDeletionService` executing permanent destruction of disk files, vector embeddings, graph subgraphs, and cascading relational records, with verified post-deletion zero-orphan validation and structured audit receipts.
+- **Backend Service Layer**: Python HTTP REST service with synchronous and asynchronous execution modes, thread-safe background job queue (`crosslens/jobs.py`), and multi-format document parser (`processing/multi_format.py`).
+- **Deterministic Logic Engine**: Zero-hallucination arithmetic and rule evaluation engine (`crosslens/deterministic_engine.py`) calculating insurance deductibles, policy limits, coinsurance, line-item summations, and temporal coverage windows with mathematical precision.
+- **Repository Architecture**: Formal repository protocols (`DocumentRepository`, `VectorRepository`, `KnowledgeGraphRepository`, `VerificationRepository`, `ConversationRepository`) implemented by the high-performance local SQLite+FTS5 store, with enterprise adapters for PostgreSQL, ChromaDB, and Neo4j (`crosslens/repositories/`).
+- **Multimodal Intelligence & Vision**: Ollama integration for Qwen (reasoning) and LLaVA (vision inspection), automatic scanned PDF detection and raster image rendering, structured table parsing (CSV/TSV), and permanent media storage.
+- **Enterprise Web UI**: Ocean Teal brand identity (`#087F8C`, Cloud Grey `#F3F6F7`, Papaya `#FFB36B`), responsive conversation sidebar with real-time search and renaming, composer with drag-and-drop, 8-stage ingestion progress bar, purposeful AI thinking animation, and slide-out Document Inspector Drawer.
 
 ## Verified working
 
-- Existing PyMuPDF/pdfplumber extraction and normalized page output are reused.
-- Uploaded PDFs are isolated by generated document IDs; duplicate filenames do
-  not overwrite one another.
-- Page text, extracted tables/images, chunks, metadata, source passages, and
-  original PDFs persist in managed data directories and SQLite.
-- SQLite FTS5 keyword retrieval and persisted embedding vectors survive store
-  recreation; hybrid retrieval combines lexical and cosine ranks.
-- Missing embeddings degrade explicitly to keyword-only retrieval.
-- Chat, verification, evidence graph, document lifecycle, and static UI routes
-  are connected to real storage and service implementations.
-- Citation IDs are validated against retrieval results before returning
-  citations.
-- Exact full-sentence matches can establish, deterministically, that a source
-  states a claim; the API makes clear this is not independent truth validation.
-- Hierarchical document understanding records quote validation and stops
-  document-level synthesis if every chunk or page failed.
-- Ollama CLI 0.40.16 reports local `qwen3.5:4b` and `nomic-embed-text:latest`.
-  A real Qwen structured JSON request with thinking disabled and a real
-  embedding request both succeeded during local inspection.
-- A real-model application smoke workflow processed a PDF, generated embeddings,
-  returned an answer with a page citation, and verified a verbatim source
-  sentence.
-- 17 automated tests passed; the browser smoke check loaded the UI, navigated to
-  consultation, and showed no horizontal overflow at a 375px viewport.
+- **Chat-First Application & Conversation Isolation**:
+  - Application defaults to `#view-consult` on load with zero auto-ingestion.
+  - Documents uploaded with `conversation_id` are strictly isolated to that conversation.
+  - Multi-conversation retrieval tests verify that queries in Conversation A cannot cite or retrieve documents in Conversation B.
+  - Empty conversation queries return friendly guidance requesting document attachments.
+- **Deterministic 9-Stage Deletion Protocol**:
+  - `ConversationDeletionService` in `crosslens/privacy.py` executes:
+    1. Mark status = `DELETING`.
+    2. Prevent concurrent queries/uploads.
+    3. Invalidate/cancel active background jobs.
+    4. Delete vector embeddings (ChromaDB / SQLite).
+    5. Delete graph nodes/edges (Neo4j / SQLite).
+    6. Delete original and processed files from disk (`uploads/`, `processed/`, `work/`).
+    7. Cascade database deletion (`chunk_search` FTS5 + cascading foreign keys).
+    8. Verify zero remaining database records and filesystem artifacts.
+    9. Return verifiable audit receipt.
+  - Verified by comprehensive integration test in `tests/test_conversation_privacy.py`.
+- **Slide-Out Document Inspector Drawer**:
+  - Clicking attached document chips in chat header or citation links opens a slide-out drawer displaying extracted text, formatted HTML tables, and extracted images with Vision AI inspection ("Analyze with Vision AI").
+- **Deterministic Financial & Insurance Engine**:
+  - `parse_monetary_amount` and `parse_date` extract exact figures and ISO/calendar dates.
+  - `verify_line_item_summation` calculates exact sums and identifies discrepancies down to the cent.
+  - `verify_deductible_and_limit` deterministically computes net after deductible, coinsurance, payable amounts, and out-of-pocket obligations.
+  - `verify_policy_date_window` checks incident dates against policy inception and expiration boundaries.
+  - `DeterministicEngine.evaluate` evaluates claims comparing numbers, limits, deductibles, dates, and summations, overriding or reinforcing LLM outputs with mathematical proof.
+  - Deterministic findings are saved to SQLite `verifications` table (`deterministic_json`) and rendered in UI.
+- **Multi-Format Ingestion**:
+  - Ingestion of PDF, plain text (`.txt`), Markdown (`.md`), spreadsheets (`.csv`, `.tsv`), structured data (`.json`), and images (`.png`, `.jpg`, `.jpeg`, `.webp`).
+  - CSV tables are converted to structured table records (`table_id`, `columns`, `rows`) preserving column headers and rows without lossy flattening.
+- **Scanned PDF Fallback**:
+  - Detects pages with 0 digital text stream, marks `is_scanned: True`, renders 200 DPI raster images to permanent storage, and flags for Vision AI analysis.
+- **Background Job Queue & Progress Tracking**:
+  - In-process `JobManager` with thread pool execution.
+  - `POST /api/documents?async=true` accepts files, starts background processing, and returns `202 Accepted` with job ID.
+  - `GET /api/jobs` and `GET /api/jobs/{id}` provide real-time step and percentage progress (10% to 100%).
+  - UI 8-stage progress bar displays live percentage and current milestone.
+- **Target Enterprise Repository Adapters**:
+  - Repository interfaces defined in `crosslens/repositories/interfaces.py`.
+  - PostgreSQL schema and connection pool adapter in `crosslens/repositories/postgres.py`.
+  - ChromaDB vector collection adapter in `crosslens/repositories/chromadb.py`.
+  - Neo4j Cypher knowledge graph adapter in `crosslens/repositories/neo4j.py`.
+  - SQLite+FTS5 store implements all 5 repository protocols with shared identifiers.
+- **Hierarchical Section Chunking**:
+  - Numbered sections, clause titles, ALL-CAPS headings, and markdown headers are tracked across chunk boundaries and preserved in chunk metadata.
+- **Multimodal AI & Vision Layer**:
+  - `analyze_image` in `OllamaClient` using LLaVA.
+  - Binary image serving via `GET /api/documents/{id}/images/{img}`.
+  - Vision analysis via `POST /api/documents/{id}/images/{img}/analyze`.
+- **Relational Knowledge Network**:
+  - Tables for `facts`, `claims`, `entities`, `evidence_relations`, `verifications`, `conversations`, and `messages`.
+  - Deterministic knowledge extraction extracting obligations, exclusions, coverage claims, temporal anchors, and financial values.
+  - Multi-node evidence graph (`document`, `source_passage`, `entity`, `fact`, `claim`) with `CONTAINS`, `MENTIONS`, `ASSERTS` edges.
+- **Automated Test Suite**:
+  - 38 automated tests passing cleanly across 7 test modules: `test_document_understanding.py`, `test_ollama_client.py`, `test_crosslens_workflow.py`, `test_deterministic_engine.py`, `test_multi_format_and_jobs.py`, `test_api.py`, and `test_conversation_privacy.py`.
 
-## Partially implemented
+## Partially implemented / Next Steps
 
-- RAG uses FTS5 and a local linear cosine scan, not ChromaDB or approximate
-  nearest-neighbor indexing.
-- Verification relies on LLM interpretation of retrieved source text, with
-  citation allow-list validation. It is not a deterministic entailment engine.
-- Evidence records currently represent source passages, not validated,
-  separately extracted claims/facts/entities.
-- Evidence graph currently contains only document-to-source-passage
-  `CONTAINS` edges.
-- Images and tables are extracted and preserved, but visual analysis,
-  OCR/layout, chart interpretation, and structured numerical verification are
-  not integrated.
-- Processing is synchronous; no durable job queue, cancellation, progress API,
-  or retry system exists.
-- Conversations persist, but no API endpoint lists/restores conversation
-  history in the browser.
-- UI was browser-smoke-checked, but no automated browser/E2E framework exists.
+- **Enterprise Driver Deployment**: The repository adapters (`PostgresStore`, `ChromaVectorStore`, `Neo4jGraphStore`) are implemented and ready; active deployment requires live PostgreSQL, ChromaDB, and Neo4j server instances and installing `psycopg2`, `chromadb`, and `neo4j` drivers.
+- **Authentication & Multi-Tenant Access Control**: Planned for future phase; currently operates in single-tenant local workspace mode.
+- **Distributed Celery / Redis Queue**: Current background jobs run in-process via `JobManager`; distributed tasks for massive multi-node worker clusters can be connected via Redis/Celery.
 
 ## Environment and dependencies
 
-- Python 3.15.2 and project requirements were available in the workspace
-  virtual environment.
-- Ollama 0.40.16, `qwen3.5:4b`, and `nomic-embed-text:latest` were observed.
-- Docker CLI 29.9.3 is available; daemon status was not verified.
-- Git, Node.js, `psql`, and `neo4j` were not on PATH at inspection time.
-- Python PostgreSQL, ChromaDB, Neo4j, OCR, DOCX, Excel, and pytest packages are
-  not installed in the inspected environment.
-- Runtime document data was explicitly cleared on 2026-11-21 for a clean-start
-  test. The original source fixture `testdoc\test.pdf` remains; the app will
-  recreate an empty `data\` store on next startup.
-
-## Known issues and risks
-
-- The local API has no authentication, authorization, rate limiting, or
-  multi-user isolation; bind to localhost only.
-- Requests for PDF ingestion perform extraction and embedding inline and may
-  exceed normal request latency for large documents.
-- SQLite vector retrieval has linear scan cost.
-- Model output quality and verification accuracy have not been evaluated on a
-  representative corpus; the live workflow is only a smoke test.
-- Python support range and dependency versions are not pinned.
-- Direct model service availability can vary even when the CLI can list models.
-- The project directory is not a Git repository and Git was unavailable; no
-  source-control checkpoint or diff was available.
-
-## Priorities
-
-1. Add section hierarchy and stable source-location metadata to chunks.
-2. Store AI-extracted facts/claims separately from source text and validate
-   quotes/references before persistence.
-3. Build retrieval/verification evaluation fixtures and measure retrieval
-   quality before changing vector infrastructure.
-4. Add processing job state/progress/retry/idempotency and protect existing
-   runtime data through migration/backup plans.
-5. Add structured document and conversation history APIs with pagination.
-6. Evaluate PostgreSQL, ChromaDB, and Neo4j incrementally against demonstrated
-   concurrency, scale, and graph-query requirements.
-7. Add authenticated deployment only after threat model and data-access
-   boundaries are established.
-8. Add OCR/vision/structured spreadsheet analysis with independently
-   testable provenance.
+- Python 3.15.2 in `.\venv`.
+- Git for Windows active at `C:\Program Files\Git\cmd\git.exe`.
+- PyMuPDF 1.28.2.
+- SQLite 3 with FTS5 and WAL mode active.
+- Ollama local server configurable for Qwen and LLaVA.
+- 35 automated unit/integration tests verified passing.

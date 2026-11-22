@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .config import PROJECT_ROOT, Settings
+from .jobs import DEFAULT_JOB_MANAGER
 from .service import CrossLensService, PayloadTooLargeError
 
 
@@ -26,8 +27,16 @@ class CrossLensHandler(BaseHTTPRequestHandler):
         path = unquote(parsed.path)
         if path == "/api/health":
             return self._json(HTTPStatus.OK, self.service.health())
+        if path == "/api/jobs":
+            return self._json(HTTPStatus.OK, {"jobs": [j.to_dict() for j in DEFAULT_JOB_MANAGER.list_jobs()]})
         if path == "/api/documents":
-            return self._json(HTTPStatus.OK, {"documents": self.service.list_documents()})
+            parsed_query = parse_qs(parsed.query)
+            conversation_id = parsed_query.get("conversation_id", [None])[0]
+            return self._json(HTTPStatus.OK, {"documents": self.service.list_documents(conversation_id=conversation_id)})
+        if path == "/api/verifications":
+            return self._json(HTTPStatus.OK, {"verifications": self.service.list_verifications()})
+        if path == "/api/conversations":
+            return self._json(HTTPStatus.OK, {"conversations": self.service.list_conversations()})
         if path == "/api/evidence/graph":
             try:
                 document_ids = self._query_document_ids(parsed.query)
@@ -41,8 +50,11 @@ class CrossLensHandler(BaseHTTPRequestHandler):
             query = parse_qs(parsed.query).get("q", [""])[0]
             try:
                 document_ids = self._query_document_ids(parsed.query)
+                parsed_query = parse_qs(parsed.query)
+                conv_id = parsed_query.get("conversation_id", [None])[0]
                 chunks, retrieval = self.service.retrieve(
                     query,
+                    conversation_id=conv_id,
                     document_ids=document_ids
                 )
                 return self._json(HTTPStatus.OK, {
@@ -53,6 +65,57 @@ class CrossLensHandler(BaseHTTPRequestHandler):
                 return self._error(HTTPStatus.BAD_REQUEST, str(error))
             except RuntimeError as error:
                 return self._error(HTTPStatus.SERVICE_UNAVAILABLE, str(error))
+
+        # Single conversation documents list
+        conv_docs_match = re.fullmatch(r"/api/conversations/([^/]+)/documents", path)
+        if conv_docs_match:
+            conv_id = conv_docs_match.group(1)
+            return self._json(
+                HTTPStatus.OK,
+                {"documents": self.service.list_documents(conversation_id=conv_id)}
+            )
+
+        # Single conversation details
+        conv_match = re.fullmatch(r"/api/conversations/([^/]+)", path)
+        if conv_match:
+            conv_id = conv_match.group(1)
+            try:
+                details = self.service.get_conversation_details(conv_id)
+                return self._json(HTTPStatus.OK, {
+                    "conversation_id": conv_id,
+                    "conversation": details["conversation"],
+                    "messages": details["messages"],
+                    "documents": details["documents"]
+                })
+            except KeyError as error:
+                return self._error(HTTPStatus.NOT_FOUND, str(error).strip("'"))
+
+        # Single background job details
+        job_match = re.fullmatch(r"/api/jobs/([^/]+)", path)
+        if job_match:
+            job_id = job_match.group(1)
+            job = DEFAULT_JOB_MANAGER.get_job(job_id)
+            if job is None:
+                return self._error(HTTPStatus.NOT_FOUND, "Job not found.")
+            return self._json(HTTPStatus.OK, {"job": job.to_dict()})
+
+        # Extracted image serving
+        img_match = re.fullmatch(r"/api/documents/([^/]+)/images/([^/]+)", path)
+        if img_match:
+            document_id, image_id = img_match.groups()
+            return self._serve_image(document_id, image_id)
+
+        # Document knowledge
+        know_match = re.fullmatch(r"/api/documents/([^/]+)/knowledge", path)
+        if know_match:
+            document_id = know_match.group(1)
+            document = self.service.get_document(document_id)
+            if document is None:
+                return self._error(HTTPStatus.NOT_FOUND, "Document not found.")
+            return self._json(HTTPStatus.OK, {
+                "document_id": document_id,
+                "knowledge": self.service.get_document_knowledge(document_id)
+            })
 
         match = re.fullmatch(r"/api/documents/([^/]+)(/file)?", path)
         if match:
@@ -68,8 +131,47 @@ class CrossLensHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlsplit(self.path).path
+        if path == "/api/conversations":
+            try:
+                body = {}
+                content_len = int(self.headers.get("Content-Length", "0"))
+                if content_len > 0:
+                    body = self._read_json()
+                title = body.get("title")
+                conv = self.service.create_conversation(title=title)
+                return self._json(HTTPStatus.CREATED, {"conversation": conv})
+            except Exception as error:
+                return self._error(HTTPStatus.BAD_REQUEST, str(error))
+
+        conv_doc_upload_match = re.fullmatch(r"/api/conversations/([^/]+)/documents", path)
+        if conv_doc_upload_match:
+            conv_id = conv_doc_upload_match.group(1)
+            return self._upload(conversation_id=conv_id)
+
         if path == "/api/documents":
             return self._upload()
+
+        # Image vision analysis
+        img_analyze_match = re.fullmatch(r"/api/documents/([^/]+)/images/([^/]+)/analyze", path)
+        if img_analyze_match:
+            document_id, image_id = img_analyze_match.groups()
+            try:
+                body = self._read_json()
+                prompt = body.get("prompt", "Describe the contents of this image in detail.")
+                model = body.get("model")
+                result = self.service.analyze_image(document_id, image_id, prompt=prompt, model=model)
+                return self._json(HTTPStatus.OK, result)
+            except FileNotFoundError as error:
+                return self._error(HTTPStatus.NOT_FOUND, str(error))
+            except ValueError as error:
+                return self._error(HTTPStatus.BAD_REQUEST, str(error))
+            except RuntimeError as error:
+                LOGGER.warning("Vision analysis failed: %s", error)
+                return self._error(HTTPStatus.SERVICE_UNAVAILABLE, str(error))
+            except Exception:
+                LOGGER.exception("Vision analysis request failed")
+                return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "Image analysis could not be completed.")
+
         if path in {"/api/chat", "/api/verify"}:
             try:
                 body = self._read_json()
@@ -103,22 +205,64 @@ class CrossLensHandler(BaseHTTPRequestHandler):
                 )
         return self._error(HTTPStatus.NOT_FOUND, "Endpoint not found.")
 
-    def do_DELETE(self):
-        match = re.fullmatch(r"/api/documents/([^/]+)", urlsplit(self.path).path)
-        if not match:
-            return self._error(HTTPStatus.NOT_FOUND, "Endpoint not found.")
-        deleted = self.service.delete_document(match.group(1))
-        if not deleted:
-            return self._error(HTTPStatus.NOT_FOUND, "Document not found.")
-        return self._json(HTTPStatus.OK, {"deleted": True})
+    def do_PATCH(self):
+        return self._handle_update_conversation()
 
-    def _upload(self):
+    def do_PUT(self):
+        return self._handle_update_conversation()
+
+    def _handle_update_conversation(self):
+        path = urlsplit(self.path).path
+        conv_match = re.fullmatch(r"/api/conversations/([^/]+)", path)
+        if conv_match:
+            conv_id = conv_match.group(1)
+            try:
+                body = self._read_json()
+                title = body.get("title")
+                if not title or not isinstance(title, str) or not title.strip():
+                    return self._error(HTTPStatus.BAD_REQUEST, "Title must be a non-empty string.")
+                self.service.rename_conversation(conv_id, title.strip())
+                conv = self.service.store.get_conversation(conv_id)
+                return self._json(HTTPStatus.OK, {"conversation": conv})
+            except KeyError as error:
+                return self._error(HTTPStatus.NOT_FOUND, str(error).strip("'"))
+            except ValueError as error:
+                return self._error(HTTPStatus.BAD_REQUEST, str(error))
+            except Exception as error:
+                LOGGER.exception("Error updating conversation %s", conv_id)
+                return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, str(error))
+        return self._error(HTTPStatus.NOT_FOUND, "Endpoint not found.")
+
+    def do_DELETE(self):
+        path = urlsplit(self.path).path
+        doc_match = re.fullmatch(r"/api/documents/([^/]+)", path)
+        if doc_match:
+            deleted = self.service.delete_document(doc_match.group(1))
+            if not deleted:
+                return self._error(HTTPStatus.NOT_FOUND, "Document not found.")
+            return self._json(HTTPStatus.OK, {"deleted": True})
+
+        conv_match = re.fullmatch(r"/api/conversations/([^/]+)", path)
+        if conv_match:
+            conv_id = conv_match.group(1)
+            try:
+                receipt = self.service.delete_conversation(conv_id)
+                if not receipt or (isinstance(receipt, dict) and receipt.get("status") == "NOT_FOUND"):
+                    return self._error(HTTPStatus.NOT_FOUND, "Conversation not found.")
+                return self._json(HTTPStatus.OK, {"deleted": True, "receipt": receipt})
+            except Exception as error:
+                LOGGER.exception("Deletion failed for conversation %s: %s", conv_id, error)
+                return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, f"Deletion failed: {error}")
+
+        return self._error(HTTPStatus.NOT_FOUND, "Endpoint not found.")
+
+    def _upload(self, conversation_id=None):
         try:
             content_type = self.headers.get("Content-Type", "")
             if not content_type.lower().startswith("multipart/form-data;"):
                 return self._error(
                     HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
-                    "Upload a PDF using multipart/form-data."
+                    "Upload a document using multipart/form-data."
                 )
             body = self._read_body()
             envelope = (
@@ -126,18 +270,37 @@ class CrossLensHandler(BaseHTTPRequestHandler):
                 "MIME-Version: 1.0\r\n\r\n"
             ).encode("ascii") + body
             message = BytesParser(policy=policy.default).parsebytes(envelope)
-            upload = next(
-                (
-                    part for part in message.iter_parts()
-                    if part.get_filename()
-                ),
-                None
-            )
+            upload = None
+            form_conversation_id = None
+            for part in message.iter_parts():
+                if part.get_filename():
+                    upload = part
+                elif part.get_param("name", header="content-disposition") == "conversation_id":
+                    form_conversation_id = part.get_payload(decode=True).decode("utf-8", errors="ignore").strip()
+
             if upload is None:
-                return self._error(HTTPStatus.BAD_REQUEST, "No PDF file was provided.")
-            document = self.service.ingest_pdf(
-                upload.get_filename(),
-                upload.get_payload(decode=True) or b""
+                return self._error(HTTPStatus.BAD_REQUEST, "No document file was provided.")
+
+            filename = upload.get_filename()
+            content = upload.get_payload(decode=True) or b""
+
+            parsed_query = parse_qs(urlsplit(self.path).query)
+            is_async = parsed_query.get("async", ["false"])[0].casefold() in ("true", "1", "yes")
+            final_conv_id = conversation_id or parsed_query.get("conversation_id", [None])[0] or form_conversation_id
+
+            if is_async:
+                job = DEFAULT_JOB_MANAGER.submit(
+                    "document_ingestion",
+                    lambda cb: self.service.ingest_document(
+                        filename, content, conversation_id=final_conv_id, progress_callback=cb
+                    )
+                )
+                return self._json(HTTPStatus.ACCEPTED, {"job": job.to_dict()})
+
+            document = self.service.ingest_document(
+                filename,
+                content,
+                conversation_id=final_conv_id
             )
             return self._json(HTTPStatus.CREATED, {"document": document})
         except PayloadTooLargeError as error:
@@ -145,10 +308,10 @@ class CrossLensHandler(BaseHTTPRequestHandler):
         except ValueError as error:
             return self._error(HTTPStatus.BAD_REQUEST, str(error))
         except Exception as error:
-            LOGGER.exception("Upload processing failed")
+            LOGGER.exception("Upload processing failed: %s", error)
             return self._error(
                 HTTPStatus.UNPROCESSABLE_ENTITY,
-                str(error) or "The PDF could not be processed."
+                f"Document could not be processed: {error}"
             )
 
     def _read_json(self):
@@ -210,6 +373,19 @@ class CrossLensHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/pdf")
         self.send_header("Content-Length", str(len(content)))
         self.send_header("Content-Disposition", 'inline; filename="document.pdf"')
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(content)
+
+    def _serve_image(self, document_id, image_id):
+        path = self.service.get_image_path(document_id, image_id)
+        if path is None or not path.is_file():
+            return self._error(HTTPStatus.NOT_FOUND, "Image not found.")
+        content = path.read_bytes()
+        content_type = mimetypes.guess_type(path.name)[0] or "image/png"
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(content)))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(content)

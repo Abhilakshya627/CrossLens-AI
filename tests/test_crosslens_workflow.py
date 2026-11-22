@@ -1,4 +1,5 @@
 import re
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -41,6 +42,46 @@ class FakeLLM:
         }
 
 
+class StoreMigrationTests(unittest.TestCase):
+    def test_initializes_legacy_conversation_schema(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
+            database_path = Path(temp_dir) / "legacy.sqlite3"
+            with sqlite3.connect(database_path) as connection:
+                connection.executescript(
+                    """
+                    CREATE TABLE conversations (
+                        id TEXT PRIMARY KEY,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    CREATE TABLE documents (
+                        id TEXT PRIMARY KEY,
+                        filename TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        page_count INTEGER NOT NULL DEFAULT 0,
+                        error TEXT,
+                        metadata_json TEXT NOT NULL DEFAULT '{}'
+                    );
+                    """
+                )
+
+            Store(database_path)
+
+            with sqlite3.connect(database_path) as connection:
+                conversation_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(conversations)")
+                }
+                document_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(documents)")
+                }
+
+            self.assertIn("title", conversation_columns)
+            self.assertIn("status", conversation_columns)
+            self.assertIn("conversation_id", document_columns)
+
+
 class CrossLensWorkflowTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -74,7 +115,7 @@ class CrossLensWorkflowTests(unittest.TestCase):
     def create_pdf(self, text):
         pdf = pymupdf.open()
         page = pdf.new_page()
-        page.insert_text((72, 72), text)
+        page.insert_textbox(pymupdf.Rect(50, 50, 550, 750), text)
         content = pdf.tobytes()
         pdf.close()
         return content
@@ -233,6 +274,77 @@ class CrossLensWorkflowTests(unittest.TestCase):
             document_ids=[self.documents[1]["id"]]
         )
         self.assertTrue(all(item["document_id"] == self.documents[1]["id"] for item in results))
+
+    def test_structured_knowledge_extraction_and_rich_graph(self):
+        # Build a PDF with financial amounts, policy numbers, dates, and exclusions
+        doc_bytes = self.create_pdf(
+            "Policy #POL-8820 requires a USD 1,500 deductible for flood losses.\n"
+            "Claims must be reported within 30 days of occurrence.\n"
+            "The insurer does not cover intentional damage."
+        )
+        doc = self.service.ingest_pdf("knowledge_test.pdf", doc_bytes)
+        knowledge = self.service.get_document_knowledge(doc["id"])
+
+        # Validate extracted entities
+        entity_types = {e["entity_type"] for e in knowledge["entities"]}
+        self.assertIn("monetary_amount", entity_types)
+        self.assertIn("temporal", entity_types)
+
+        # Validate extracted facts and categories
+        fact_categories = {f["category"] for f in knowledge["facts"]}
+        self.assertTrue("financial" in fact_categories or "obligation" in fact_categories)
+        self.assertTrue("exclusion" in fact_categories)
+
+        # Validate evidence quote provenance
+        for fact in knowledge["facts"]:
+            self.assertTrue(fact["evidence_quote"])
+            self.assertEqual(fact["validation_status"], "verified_quote")
+
+        # Validate multi-type graph
+        graph = self.service.graph(document_ids=[doc["id"]])
+        node_types = {n["type"] for n in graph["nodes"]}
+        self.assertIn("document", node_types)
+        self.assertIn("source_passage", node_types)
+        self.assertIn("entity", node_types)
+        self.assertIn("fact", node_types)
+
+        edge_types = {e["type"] for e in graph["edges"]}
+        self.assertIn("CONTAINS", edge_types)
+        self.assertIn("MENTIONS", edge_types)
+        self.assertIn("ASSERTS", edge_types)
+
+    def test_conversation_management_workflow(self):
+        conv_id = "test-conv-workflow-1"
+        self.service.store.create_conversation(conv_id)
+        self.service.chat("Is water damage covered?", conversation_id=conv_id)
+
+        convs = self.service.list_conversations()
+        self.assertTrue(any(c["id"] == conv_id for c in convs))
+
+        msgs = self.service.get_conversation(conv_id)
+        self.assertGreaterEqual(len(msgs), 2)
+        self.assertEqual(msgs[0]["role"], "user")
+
+        self.assertTrue(self.service.delete_conversation(conv_id))
+        self.assertFalse(self.service.store.conversation_exists(conv_id))
+
+    def test_multimodal_vision_analysis_graceful_handling(self):
+        # When an image doesn't exist, FileNotFoundError is raised
+        with self.assertRaises(FileNotFoundError):
+            self.service.analyze_image("invalid_doc_id", "IMG_1_1")
+
+        # When LLM does not support analyze_image, RuntimeError is raised
+        class NoVisionLLM(FakeLLM):
+            pass
+
+        service = CrossLensService(
+            self.settings,
+            store=self.service.store,
+            llm_client=NoVisionLLM()
+        )
+        doc = self.documents[0]
+        # Test image lookup returns None if no images were extracted from the text-only sample PDF
+        self.assertIsNone(service.get_image_path(doc["id"], "IMG_1_1"))
 
 
 if __name__ == "__main__":

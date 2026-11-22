@@ -2,22 +2,29 @@
 
 ## Current verified architecture
 
-CrossLens currently runs as one local Python process with a same-origin static
-frontend and JSON API:
+CrossLens currently runs as one local Python process with a chat-first conversational frontend and JSON API:
 
 ```text
-web/ (HTML/CSS/JavaScript)
-    │ same-origin requests
+web/ (Chat-first conversational UI, Ocean Teal visual identity, 8-stage progress, document drawer)
+    │ same-origin requests (synchronous or ?async=true)
     ▼
 crosslens.api (ThreadingHTTPServer)
+    ├── crosslens.jobs.JobManager (background worker pool & progress tracker)
     ▼
 crosslens.service
+    ├── crosslens.privacy.ConversationDeletionService (9-stage deletion protocol & zero-orphan check)
+    ├── processing.multi_format (PDF, TXT, MD, CSV, TSV, JSON, Images, Scanned PDF)
     ├── document_builder.py
     │    ├── pdfExtractor (PyMuPDF and pdfplumber)
     │    ├── processing.document_normalizer
-    │    └── processing.chunker
-    ├── models.llm_client (Ollama chat and embeddings)
-    └── crosslens.storage (SQLite, FTS5, persisted embedding JSON)
+    │    └── processing.chunker (hierarchical section heading tracking)
+    ├── crosslens.deterministic_engine (arithmetic, limits, deductibles, dates)
+    ├── models.llm_client (Ollama chat, embeddings, and LLaVA vision analysis)
+    └── crosslens.repositories (Abstract interfaces)
+         ├── crosslens.storage.Store (SQLite, FTS5, embeddings, relational tables)
+         ├── crosslens.repositories.postgres.PostgresStore (PostgreSQL enterprise DDL/client)
+         ├── crosslens.repositories.chromadb.ChromaVectorStore (ChromaDB vector collection adapter)
+         └── crosslens.repositories.neo4j.Neo4jGraphStore (Neo4j Cypher knowledge graph adapter)
 ```
 
 `CrossLensService.ingest_pdf` validates a PDF signature and size, gives it a
@@ -27,7 +34,8 @@ source metadata. Embedding failure is logged and leaves the document available
 for FTS keyword search.
 
 The SQLite database stores document status and metadata, chunks, vector
-embeddings, source-passage evidence, conversations, and messages. The FTS5
+embeddings, source-passage evidence, structured facts, claims, entities,
+evidence relationships, verifications, conversations, and messages. The FTS5
 table supports lexical lookup. Hybrid retrieval combines FTS and cosine ranks
 with reciprocal-rank fusion; its vector scan is linear and local, not an ANN
 index.
@@ -38,18 +46,36 @@ set before citations are formed from stored source text and page metadata.
 For claims that exactly match a complete retrieved sentence, a deterministic
 text comparison can support a narrow "the document states this" conclusion;
 the response explicitly distinguishes that from independent fact validation.
-Current graph output represents `Document -[CONTAINS]-> Source passage` only.
+Graph output represents a multi-type evidence network:
+`Document -[CONTAINS]-> Source passage -[MENTIONS]-> Entity`
+`Source passage -[ASSERTS]-> Fact / Claim`
+plus extracted domain relationships (`RELATES_TO`, `HAS_LIMIT`, etc.).
+
+Multimodal image artifacts are extracted and preserved alongside processed
+documents, served via `/api/documents/{id}/images/{img}`, and supported by
+an on-demand Vision AI pipeline using LLaVA (or configured vision models)
+via Ollama.
 
 ## Data contracts and identity
 
 - Document IDs are random UUID hex strings.
-- Chunk and evidence IDs come from the existing deterministic chunk IDs under
-  the unique document ID.
+- Chunk and evidence IDs come from the deterministic chunk IDs under
+  the unique document ID (`{doc}_P{page}_C{chunk}`).
+- Facts, claims, and entities use structured identifiers (`{doc}_F{n}`, `{doc}_CLM{n}`, `{doc}_ENT{n}`).
 - A source passage retains document ID, chunk ID, filename, page start/end,
-  chunk type, original chunk text, and chunk metadata.
+  chunk type, section heading, original chunk text, and chunk metadata.
 - `normalized_document.json` remains the existing on-disk interchange format.
 - Upload files and generated data are in the configured data directories, not
   in the source-code package.
+- All documents, chunks, and knowledge extractions are strictly scoped to `conversation_id`.
+  Cross-conversation retrieval is blocked at the storage and service layer.
+
+## Privacy and verified deletion architecture
+
+- **Conversation Scoping Hierarchy:** `Conversation -> Uploaded Files -> Document Versions -> Chunks -> Embeddings -> Evidence -> Verification Results`.
+- **Zero Cross-Conversation Leakage:** Search queries isolate candidates strictly to documents belonging to the calling conversation.
+- **9-Stage Deletion Protocol:** Managed centrally by `ConversationDeletionService` in `crosslens/privacy.py`. Purges files from disk (`uploads/`, `processed/`, `work/`), vector embeddings, knowledge graphs, and cascading SQLite foreign keys, verified by post-deletion zero-orphan checks before returning an audit receipt.
+- For complete specification, see [docs/DATA_PRIVACY_AND_DELETION.md](file:///c:/Users/NITRO%205/OneDrive/Desktop/CrossLensAI/docs/DATA_PRIVACY_AND_DELETION.md).
 
 ## Operational boundaries
 
@@ -58,11 +84,12 @@ Current graph output represents `Document -[CONTAINS]-> Source passage` only.
 - Processing runs synchronously in the request thread; a large PDF can occupy
   one worker for a long time.
 - SQLite is the sole structured store. It is suitable for the current
-  single-user local application, but not a multi-user enterprise deployment.
-- Conversation messages persist, but there is no conversation-list/history API
-  for restoring sessions from the browser.
-- Images and tables are extracted and preserved in normalized page records;
-  no vision model or structured image analysis is currently wired into the
+  single-user local application, but structured with clean abstractions that
+  map directly to PostgreSQL, ChromaDB, and Neo4j.
+- Conversations persist and are fully manageable via the conversation lifecycle API
+  and UI history sidebar.
+- Images and tables are extracted, preserved, rendered in the web workspace, and
+  connectable to Ollama vision analysis.
   application.
 
 ## Target architecture — staged, not yet implemented

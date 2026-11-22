@@ -8,8 +8,17 @@ from pathlib import Path
 from document_builder import process_pdf
 from models.llm_client import OllamaClient
 from processing.chunker import chunk_document
+from processing.multi_format import (
+    SUPPORTED_EXTENSIONS,
+    build_csv_document,
+    build_image_document,
+    build_text_document,
+    handle_scanned_pdf_pages,
+)
 
 from .config import Settings
+from .deterministic_engine import DeterministicEngine
+from .privacy import ConversationDeletionService
 from .storage import Store
 
 
@@ -40,42 +49,88 @@ class CrossLensService:
         self.llm = llm_client or OllamaClient(
             model=self.settings.llm_model,
             base_url=self.settings.ollama_url,
-            embedding_model=self.settings.embedding_model
+            embedding_model=self.settings.embedding_model,
+            vision_model=getattr(self.settings, "vision_model", None)
         )
 
-    def ingest_pdf(self, filename, content):
+    def ingest_pdf(self, filename, content, *, conversation_id=None, progress_callback=None):
         if not filename or Path(filename).suffix.casefold() != ".pdf":
             raise ValueError("Only PDF documents can be uploaded.")
+        return self.ingest_document(
+            filename,
+            content,
+            conversation_id=conversation_id,
+            progress_callback=progress_callback
+        )
+
+    def ingest_document(self, filename, content, *, conversation_id=None, progress_callback=None):
+        if not filename:
+            raise ValueError("A filename is required.")
+        suffix = Path(filename).suffix.casefold()
+        if suffix not in SUPPORTED_EXTENSIONS:
+            allowed = ", ".join(sorted(SUPPORTED_EXTENSIONS))
+            raise ValueError(f"Unsupported file format '{suffix}'. Supported formats: {allowed}")
         if not content:
-            raise ValueError("The uploaded PDF is empty.")
-        if not content.startswith(b"%PDF-"):
+            raise ValueError("The uploaded document is empty.")
+        if suffix == ".pdf" and not content.startswith(b"%PDF-"):
             raise ValueError("The uploaded file does not have a valid PDF signature.")
         if len(content) > self.settings.max_upload_bytes:
             raise PayloadTooLargeError(
-                "The uploaded PDF exceeds the configured size limit."
+                "The uploaded document exceeds the configured size limit."
             )
+
+        cb = progress_callback or (lambda pct, step: None)
+        cb(10, f"Initializing ingestion for {filename}")
 
         document_id = uuid.uuid4().hex
         safe_filename = Path(filename).name
-        upload_path = self.upload_dir / f"{document_id}.pdf"
+        upload_path = self.upload_dir / f"{document_id}{suffix}"
         work_path = self.work_dir / document_id
         upload_path.write_bytes(content)
-        self.store.create_document(document_id, safe_filename)
+        self.store.create_document(document_id, safe_filename, conversation_id=conversation_id)
+
+        # Auto-update conversation title if it was a default placeholder
+        if conversation_id:
+            conv = self.store.get_conversation(conversation_id)
+            if conv and conv.get("title") in ("New Consultation", None, ""):
+                self.store.rename_conversation(conversation_id, f"Analysis: {safe_filename}")
 
         try:
-            process_pdf(
-                upload_path,
-                output_root=self.settings.processed_dir,
-                work_root=work_path,
-                document_id=document_id,
-                display_name=safe_filename
-            )
             document_dir = self.settings.processed_dir / document_id
+            document_dir.mkdir(parents=True, exist_ok=True)
             normalized_path = document_dir / "normalized_document.json"
+
+            cb(25, "Extracting document content and structure")
+            if suffix == ".pdf":
+                process_pdf(
+                    upload_path,
+                    output_root=self.settings.processed_dir,
+                    work_root=work_path,
+                    document_id=document_id,
+                    display_name=safe_filename
+                )
+                scanned_count = handle_scanned_pdf_pages(
+                    upload_path,
+                    normalized_path,
+                    work_path / "extracted_images",
+                    document_id
+                )
+                if scanned_count > 0:
+                    LOGGER.info("Document %s contains %d scanned page(s)", document_id, scanned_count)
+            elif suffix in (".txt", ".md"):
+                build_text_document(upload_path, document_dir, document_id, safe_filename)
+            elif suffix in (".csv", ".tsv"):
+                build_csv_document(upload_path, document_dir, document_id, safe_filename)
+            elif suffix in (".png", ".jpg", ".jpeg", ".webp"):
+                build_image_document(upload_path, document_dir, document_id, safe_filename)
+
+            cb(45, "Performing hierarchical section chunking")
             chunks_data = chunk_document(normalized_path)
             chunks = chunks_data.get("chunks", [])
             embedding_error = None
             embeddings = {}
+
+            cb(60, "Generating semantic vector embeddings")
             if chunks:
                 try:
                     vectors = self.llm.embed([chunk["text"] for chunk in chunks])
@@ -93,6 +148,22 @@ class CrossLensService:
 
             self.store.add_chunks(document_id, chunks, embeddings)
             document = json.loads(normalized_path.read_text(encoding="utf-8"))
+
+            # Copy extracted images to permanent document directory
+            images_src = work_path / "extracted_images"
+            images_dst = document_dir / "images"
+            if images_src.is_dir():
+                images_dst.mkdir(parents=True, exist_ok=True)
+                for img_file in images_src.iterdir():
+                    if img_file.is_file():
+                        shutil.copy2(img_file, images_dst / img_file.name)
+
+            cb(80, "Extracting facts, entities, and evidence relationships")
+            # Extract and persist structured knowledge (facts, claims, entities)
+            knowledge = self._extract_knowledge(chunks, document_id)
+            self.store.add_extracted_knowledge(document_id, knowledge)
+
+            cb(95, "Finalizing document metadata and indexing")
             self.store.update_document(
                 document_id,
                 status="ready",
@@ -104,9 +175,13 @@ class CrossLensService:
                         else "unavailable"
                     ),
                     "embedding_error": embedding_error,
-                    "chunk_count": len(chunks)
+                    "chunk_count": len(chunks),
+                    "extracted_facts": len(knowledge.get("facts", [])),
+                    "extracted_entities": len(knowledge.get("entities", [])),
+                    "format": suffix.lstrip(".")
                 }
             )
+            cb(100, "Ready")
         except Exception as error:
             LOGGER.exception("Document processing failed for %s", document_id)
             self.store.update_document(
@@ -118,8 +193,8 @@ class CrossLensService:
 
         return self.store.get_document(document_id)
 
-    def list_documents(self):
-        return self.store.list_documents()
+    def list_documents(self, conversation_id=None):
+        return self.store.list_documents(conversation_id=conversation_id)
 
     def get_document(self, document_id):
         document = self.store.get_document(document_id)
@@ -140,16 +215,57 @@ class CrossLensService:
             ]
         else:
             document["pages"] = []
+        document["knowledge"] = self.store.get_document_knowledge(document_id)
         return document
 
     def get_pdf_path(self, document_id):
         document = self.store.get_document(document_id)
         if document is None:
             return None
+        if self.upload_dir.is_dir():
+            for file in self.upload_dir.iterdir():
+                if file.stem == document_id and file.is_file():
+                    return file.resolve()
         path = (self.upload_dir / f"{document_id}.pdf").resolve()
         if path.parent != self.upload_dir.resolve() or not path.is_file():
-            raise FileNotFoundError("The original PDF is unavailable.")
+            raise FileNotFoundError("The original document file is unavailable.")
         return path
+
+    def get_image_path(self, document_id, image_id):
+        document = self.store.get_document(document_id)
+        if document is None:
+            return None
+        doc_images_dir = self.settings.processed_dir / document_id / "images"
+        work_images_dir = self.work_dir / document_id / "extracted_images"
+        for directory in [doc_images_dir, work_images_dir]:
+            if not directory.is_dir():
+                continue
+            for file in directory.iterdir():
+                if not file.is_file():
+                    continue
+                if file.name == image_id or file.stem == image_id:
+                    return file
+                m = re.match(r"IMG_(\d+)_(\d+)", image_id, re.IGNORECASE)
+                if m:
+                    p_num, img_num = m.groups()
+                    if f"_page_{p_num}_image_{img_num}" in file.stem:
+                        return file
+        return None
+
+    def analyze_image(self, document_id, image_id, prompt="Describe the contents of this image in detail.", model=None):
+        path = self.get_image_path(document_id, image_id)
+        if path is None:
+            raise FileNotFoundError(f"Image '{image_id}' not found for document {document_id}")
+        content = path.read_bytes()
+        if not hasattr(self.llm, "analyze_image"):
+            raise RuntimeError("The configured model client does not support vision analysis.")
+        result = self.llm.analyze_image(content, prompt=prompt, model=model)
+        return {
+            "document_id": document_id,
+            "image_id": image_id,
+            "filename": path.name,
+            **result
+        }
 
     def delete_document(self, document_id):
         if not self.store.delete_document(document_id):
@@ -173,9 +289,20 @@ class CrossLensService:
         elif resolved_path.is_file():
             resolved_path.unlink()
 
-    def retrieve(self, query, *, document_ids=None, limit=8):
+    def retrieve(self, query, *, conversation_id=None, document_ids=None, limit=8):
         query = self._validate_query(query)
-        if document_ids:
+        if conversation_id is not None:
+            conv_docs = self.store.list_documents(conversation_id=conversation_id)
+            if not conv_docs and not document_ids:
+                return [], {"mode": "none", "embedding_warning": None}
+            conv_doc_ids = {d["id"] for d in conv_docs}
+            if document_ids:
+                unknown = sorted(set(document_ids) - conv_doc_ids)
+                if unknown:
+                    raise ValueError(f"Unknown or unauthorized document id(s): {', '.join(unknown)}")
+            else:
+                document_ids = list(conv_doc_ids)
+        elif document_ids:
             known = {document["id"] for document in self.store.list_documents()}
             unknown = sorted(set(document_ids) - known)
             if unknown:
@@ -189,6 +316,7 @@ class CrossLensService:
             LOGGER.warning("Semantic retrieval unavailable: %s", error)
         results, mode = self.store.search(
             query,
+            conversation_id=conversation_id,
             document_ids=document_ids,
             query_embedding=query_embedding,
             limit=limit
@@ -211,11 +339,19 @@ class CrossLensService:
 
     def chat(self, query, *, document_ids=None, conversation_id=None):
         query = self._validate_query(query)
+        explicit_conversation = conversation_id is not None
         if conversation_id is None:
             conversation_id = uuid.uuid4().hex
-            self.store.create_conversation(conversation_id)
+            title = query[:40].strip() + ("..." if len(query) > 40 else "")
+            self.store.create_conversation(conversation_id, title=title)
         elif not self.store.conversation_exists(conversation_id):
             raise KeyError(f"Unknown conversation: {conversation_id}")
+        else:
+            conv_meta = self.store.get_conversation(conversation_id)
+            if conv_meta and (not conv_meta.get("title") or conv_meta.get("title") in ("New Consultation", "New Chat", "Consultation")):
+                if conv_meta.get("message_count", 0) == 0:
+                    title = query[:40].strip() + ("..." if len(query) > 40 else "")
+                    self.store.rename_conversation(conversation_id, title)
 
         history = [
             {"role": item["role"], "content": item["content"]}
@@ -223,38 +359,59 @@ class CrossLensService:
             if item["role"] in ("user", "assistant")
         ]
         self.store.add_message(conversation_id, "user", query)
-        retrieved, retrieval = self.retrieve(query, document_ids=document_ids)
+
+        conv_docs = self.store.list_documents(conversation_id=conversation_id)
+        scoped_conv_id = conversation_id if (explicit_conversation or conv_docs) else None
+        retrieved, retrieval = self.retrieve(
+            query,
+            conversation_id=scoped_conv_id,
+            document_ids=document_ids
+        )
         if not retrieved:
-            result = {
-                "conversation_id": conversation_id,
-                "answer": "I could not find relevant supporting passages in the selected documents.",
-                "status": "INSUFFICIENT EVIDENCE",
-                "citations": [],
-                "retrieval": retrieval
-            }
+            if explicit_conversation and not conv_docs and not document_ids:
+                result = {
+                    "conversation_id": conversation_id,
+                    "answer": "No documents have been attached to this conversation yet. Please attach or upload documents (PDF, CSV, TXT, or images) to begin analysis.",
+                    "status": "NO_DOCUMENTS",
+                    "citations": [],
+                    "retrieval": retrieval
+                }
+            else:
+                result = {
+                    "conversation_id": conversation_id,
+                    "answer": "I could not find relevant supporting passages in the attached documents.",
+                    "status": "INSUFFICIENT EVIDENCE",
+                    "citations": [],
+                    "retrieval": retrieval
+                }
         else:
             context, valid_ids = self._format_context(retrieved)
-            prompt = (
-                "Question:\n" + query + "\n\n"
-                "Source passages (the bracketed IDs are the only valid citations):\n"
-                + context
-                + "\nReturn JSON with keys answer, status, citation_ids. "
-                  "Status must be ANSWERED or INSUFFICIENT EVIDENCE. "
-                  "Cite only passages that directly support the answer. "
-                  "If the passages do not answer the question, state that explicitly."
+            system_prompt = (
+                "You are CrossLens AI, an expert multimodal document intelligence and evidence consultant. "
+                "Your objective is to provide a comprehensive, transparent, and evidence-grounded response.\n\n"
+                "CRITICAL INSTRUCTIONS:\n"
+                "1. Direct Assessment: State clearly whether the question or claim is VERIFIED / SUPPORTED, CONTRADICTED, "
+                "or NOT VERIFIED / INSUFFICIENT EVIDENCE based on the provided source passages.\n"
+                "2. Substantive Reasoning: Explain thoroughly WHY the evidence supports, contradicts, or fails to verify the claim from your understanding "
+                "of the source text. Detail specific clauses, conditions, definitions, metrics, figures, or rules.\n"
+                "3. If Not Verified: Clearly explain what information is missing, what the passages state instead, or why it cannot be settled.\n"
+                "4. Citations: Cite ONLY the exact bracketed passage IDs (e.g. [DOC_P1_C1]) that directly support your findings.\n"
+                "Format your answer cleanly with Markdown: use bold text, clear paragraphs, and bullet points.\n"
+                "Return JSON ONLY with keys: answer (string), status ('ANSWERED' or 'INSUFFICIENT EVIDENCE'), citation_ids (array of string IDs)."
+            )
+            user_prompt = (
+                f"Question / Claim to investigate:\n{query}\n\n"
+                f"Source passages (the bracketed IDs are the only valid citations):\n"
+                f"{context}\n\n"
+                "Provide your consultative analysis with detailed reasoning explaining why the claim or question is verified, contradicted, or not verified based on the source passages. Return JSON with keys: answer, status, citation_ids."
             )
             response = self.llm.generate_json(
-                "Answer only from provided source passages. Never invent facts or citations. "
-                "Distinguish source facts from uncertainty. Return JSON only.",
-                prompt,
+                system_prompt,
+                user_prompt,
                 messages=[
-                    {"role": "system", "content": (
-                        "Answer only from provided source passages. Never invent facts "
-                        "or citations. Distinguish source facts from uncertainty. "
-                        "Return JSON only."
-                    )},
+                    {"role": "system", "content": system_prompt},
                     *history,
-                    {"role": "user", "content": prompt}
+                    {"role": "user", "content": user_prompt}
                 ]
             )
             result = self._validate_chat_response(
@@ -264,6 +421,23 @@ class CrossLensService:
                 conversation_id,
                 retrieval
             )
+
+            # Check if deterministic financial or numerical evaluation applies to this query
+            doc_ids_to_check = set(document_ids or []) | {c["document_id"] for c in retrieved}
+            known_facts = []
+            for did in doc_ids_to_check:
+                k = self.store.get_document_knowledge(did)
+                known_facts.extend(k.get("facts", []))
+
+            det_result = DeterministicEngine.evaluate(query, known_facts, retrieved)
+            if det_result and det_result.is_applicable:
+                result["deterministic_analysis"] = det_result.to_dict()
+                det_note = f"\n\n**Deterministic Mathematical Verification ({det_result.status}):**\n"
+                if det_result.formula:
+                    det_note += f"- **Formula:** `{det_result.formula}`\n"
+                for finding in det_result.findings:
+                    det_note += f"- {finding}\n"
+                result["answer"] += det_note
 
         self.store.add_message(
             conversation_id,
@@ -277,30 +451,38 @@ class CrossLensService:
         claim = self._validate_query(claim)
         retrieved, retrieval = self.retrieve(claim, document_ids=document_ids)
         if not retrieved:
-            return {
+            result = {
+                "id": uuid.uuid4().hex,
                 "claim": claim,
                 "status": "INSUFFICIENT EVIDENCE",
                 "reasoning": "No relevant source passages were found in the selected documents.",
                 "supporting_evidence": [],
                 "contradicting_evidence": [],
                 "qualifying_evidence": [],
+                "missing_information": [],
+                "document_ids": document_ids or [],
                 "retrieval": retrieval
             }
+            self.store.save_verification(result)
+            return result
 
         context, valid_ids = self._format_context(retrieved)
+        system_prompt = (
+            "You are an evidence analyst and verification expert. Assess strictly what the source passages establish. "
+            "In 'reasoning', provide a thorough explanation of your understanding: explain WHY the claim is verified "
+            "or why it is not verified, quoting specific source text and identifying exact discrepancies or missing clauses. "
+            "Do not infer beyond the source text. Return JSON only."
+        )
         prompt = (
             f"Claim to investigate:\n{claim}\n\n"
             f"Source passages:\n{context}\n\n"
             "Assess only what these passages establish. Return JSON with keys: "
             "status, reasoning, supporting_evidence_ids, contradicting_evidence_ids, "
             "qualifying_evidence_ids, missing_information. Use exactly one status from "
-            f"{sorted(OUTCOMES)}. Do not treat absence of a statement as contradiction. "
-            "If evidence is ambiguous, incomplete, or does not directly settle the claim, "
-            "use REQUIRES HUMAN REVIEW or INSUFFICIENT EVIDENCE. Cite only supplied IDs."
+            f"{sorted(OUTCOMES)}. In 'reasoning', explain clearly WHY the claim is verified, contradicted, or not verified based on the source text. Cite only supplied IDs."
         )
         response = self.llm.generate_json(
-            "You are an evidence analyst. Do not infer beyond the source text. "
-            "Do not rely on confidence scores. Return JSON only.",
+            system_prompt,
             prompt
         )
         result = self._validate_verification(
@@ -336,6 +518,36 @@ class CrossLensService:
                 "establish the claim beyond the available documents."
             )
             result["missing_information"] = []
+
+        result["id"] = uuid.uuid4().hex
+        result["document_ids"] = document_ids or []
+
+        # Deterministic Mathematical & Logical Evaluation Layer
+        doc_ids_to_check = set(document_ids or []) | {c["document_id"] for c in retrieved}
+        known_facts = []
+        for did in doc_ids_to_check:
+            k = self.store.get_document_knowledge(did)
+            known_facts.extend(k.get("facts", []))
+
+        det_result = DeterministicEngine.evaluate(claim, known_facts, retrieved)
+        if det_result and det_result.is_applicable:
+            result["deterministic_analysis"] = det_result.to_dict()
+            if det_result.status == "CONTRADICTED":
+                result["status"] = "CONTRADICTED"
+                result["reasoning"] = (
+                    "Contradicted by deterministic mathematical evaluation: "
+                    + "; ".join(det_result.findings)
+                )
+            elif det_result.status == "VERIFIED" and not result["contradicting_evidence"]:
+                result["status"] = "VERIFIED"
+                result["reasoning"] = (
+                    "Verified by deterministic mathematical evaluation: "
+                    + "; ".join(det_result.findings)
+                )
+        else:
+            result["deterministic_analysis"] = None
+
+        self.store.save_verification(result)
         return result
 
     def _format_context(self, chunks):
@@ -457,6 +669,156 @@ class CrossLensService:
             raise ValueError("Queries must be 4,000 characters or fewer.")
         return query
 
+    @classmethod
+    def _extract_knowledge(cls, chunks, document_id):
+        facts = []
+        claims = []
+        entities = []
+        relationships = []
+        seen_entities = set()
+
+        for chunk in chunks:
+            chunk_id = chunk["chunk_id"]
+            text = chunk.get("text", "")
+            sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
+
+            # 1. Monetary and financial values
+            for match in re.finditer(
+                r"(\$\s*[0-9]+(?:,[0-9]{3})*(?:\.[0-9]{2})?|(?:USD|EUR|GBP)\s*[0-9]+(?:,[0-9]{3})*(?:\.[0-9]{2})?|"
+                r"[0-9]+(?:,[0-9]{3})*(?:\.[0-9]{2})?\s*(?:USD|EUR|GBP|dollars|cents)|"
+                r"\b(?:Amount|Cost|Price|Total|Fee|Payment|Balance)[:\s|]+([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{2})?)\b)",
+                text,
+                re.IGNORECASE
+            ):
+                val = (match.group(2) or match.group(1)).strip()
+                display_val = f"${val}" if not any(c in val for c in ("$", "USD", "EUR", "GBP", "dollars")) else val
+                sentence = next((s for s in sentences if val in s), text[:140])
+                ent_key = (val.casefold(), "monetary_amount")
+                if ent_key not in seen_entities:
+                    seen_entities.add(ent_key)
+                    entities.append({
+                        "name": display_val,
+                        "entity_type": "monetary_amount",
+                        "chunk_id": chunk_id,
+                        "evidence_quote": sentence
+                    })
+                    facts.append({
+                        "statement": f"Stated financial figure: {display_val}",
+                        "evidence_quote": sentence,
+                        "category": "financial",
+                        "chunk_id": chunk_id
+                    })
+
+            # 2. Dates, time intervals, deadlines
+            for match in re.finditer(
+                r"(\b(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2},?\s+\d{4}\b|\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}/\d{1,2}/\d{2,4}\b|\b\d+\s+(?:calendar\s+days|business\s+days|days|months|years)\b)",
+                text,
+                re.IGNORECASE
+            ):
+                val = match.group(1).strip()
+                sentence = next((s for s in sentences if val in s), text[:140])
+                ent_key = (val.casefold(), "temporal")
+                if ent_key not in seen_entities:
+                    seen_entities.add(ent_key)
+                    entities.append({
+                        "name": val,
+                        "entity_type": "temporal",
+                        "chunk_id": chunk_id,
+                        "evidence_quote": sentence
+                    })
+
+            # 3. Policy and clause references
+            for match in re.finditer(
+                r"\b(?:Policy|Claim|Certificate|Section|Article|Clause|Schedule|Rider)\s+(?:#|No\.?|Number)?\s*([A-Z0-9\-–.]+)\b",
+                text,
+                re.IGNORECASE
+            ):
+                val = match.group(0).strip()
+                sentence = next((s for s in sentences if val in s), text[:140])
+                ent_key = (val.casefold(), "reference")
+                if ent_key not in seen_entities:
+                    seen_entities.add(ent_key)
+                    entities.append({
+                        "name": val,
+                        "entity_type": "reference",
+                        "chunk_id": chunk_id,
+                        "evidence_quote": sentence
+                    })
+
+            # 4. Conditions, obligations, exclusions, coverage statements
+            for sentence in sentences:
+                if len(sentence) < 15 or len(sentence) > 350:
+                    continue
+                s_lower = sentence.casefold()
+                if any(k in s_lower for k in ("shall ", "must ", "required to", "condition precedent", "agrees to")):
+                    facts.append({
+                        "statement": sentence,
+                        "evidence_quote": sentence,
+                        "category": "obligation",
+                        "chunk_id": chunk_id
+                    })
+                elif any(k in s_lower for k in ("does not cover", "excluded", "exclusion", "not liable", "no coverage")):
+                    facts.append({
+                        "statement": sentence,
+                        "evidence_quote": sentence,
+                        "category": "exclusion",
+                        "chunk_id": chunk_id
+                    })
+                elif any(k in s_lower for k in ("covers ", "coverage includes", "insured against", "indemnify")):
+                    claims.append({
+                        "statement": sentence,
+                        "evidence_quote": sentence,
+                        "chunk_id": chunk_id
+                    })
+
+        return {
+            "facts": facts[:60],
+            "claims": claims[:40],
+            "entities": entities[:60],
+            "relationships": relationships
+        }
+
+    def list_verifications(self, limit=50):
+        return self.store.list_verifications(limit=limit)
+
+    def list_conversations(self, limit=50):
+        return self.store.list_conversations(limit=limit)
+
+    def create_conversation(self, title=None):
+        conversation_id = uuid.uuid4().hex
+        return self.store.create_conversation(conversation_id, title=title)
+
+    def rename_conversation(self, conversation_id, title):
+        if not self.store.conversation_exists(conversation_id):
+            raise KeyError(f"Unknown conversation: {conversation_id}")
+        return self.store.rename_conversation(conversation_id, title)
+
+    def get_conversation(self, conversation_id):
+        if not self.store.conversation_exists(conversation_id):
+            raise KeyError(f"Unknown conversation: {conversation_id}")
+        return self.store.get_messages(conversation_id, limit=100)
+
+    def get_conversation_details(self, conversation_id):
+        meta = self.store.get_conversation(conversation_id)
+        if meta is None:
+            raise KeyError(f"Unknown conversation: {conversation_id}")
+        messages = self.store.get_messages(conversation_id, limit=100)
+        return {
+            "conversation": meta,
+            "messages": messages,
+            "documents": meta.get("documents", [])
+        }
+
+    def delete_conversation(self, conversation_id):
+        deletion_svc = ConversationDeletionService(
+            store=self.store,
+            settings=self.settings
+        )
+        return deletion_svc.delete_conversation_completely(conversation_id)
+
+    def get_document_knowledge(self, document_id):
+        return self.store.get_document_knowledge(document_id)
+
     def graph(self, document_ids=None):
         return self.store.get_evidence_graph(document_ids=document_ids)
 
@@ -466,5 +828,6 @@ class CrossLensService:
             "status": "ok",
             **counts,
             "llm_model": self.settings.llm_model,
-            "embedding_model": self.settings.embedding_model
+            "embedding_model": self.settings.embedding_model,
+            "vision_model": getattr(self.settings, "vision_model", "qwen3.5:4b")
         }

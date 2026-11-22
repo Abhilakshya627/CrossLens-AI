@@ -19,8 +19,55 @@ MIN_CHUNK_SIZE = 300
 
 
 # ==================================================
-# TEXT SPLITTING
+# TEXT SPLITTING & SECTION DETECTION
 # ==================================================
+
+def detect_section_heading(line):
+    """
+    Detect whether a single line is likely a section or structural heading.
+    """
+    stripped = line.strip()
+    if not stripped or len(stripped) > 100 or len(stripped) < 3:
+        return None
+
+    # Markdown headers (# Header)
+    match_md = re.match(r"^#{1,4}\s+(.+)$", stripped)
+    if match_md:
+        return match_md.group(1).strip()
+
+    # Formal section prefixes (Section 1, Article II, etc.)
+    if re.match(
+        r"^(?:section|article|part|clause|item|chapter|schedule|appendix|exhibit|rule)\s+[0-9a-zivxlc]+[\s.:\-–—].*",
+        stripped,
+        re.IGNORECASE
+    ):
+        return stripped
+
+    # Numbered headings like 1.1 Scope of Coverage or 1. Background
+    if re.match(r"^[0-9]+(?:\.[0-9]+)*\.?\s+[A-Z][\w\s\-–—,()]{2,80}$", stripped):
+        return stripped
+
+    # ALL CAPS headings (e.g. COVERAGE LIMITATIONS, SPECIAL PROVISIONS)
+    words = stripped.split()
+    if stripped.isupper() and 1 <= len(words) <= 8 and not re.search(r"[.!?:;]$", stripped):
+        if not re.match(r"^(?:PAGE\s+\d+|SOURCE\s+FILE:?.*)$", stripped, re.IGNORECASE):
+            return stripped
+
+    return None
+
+
+def extract_leading_heading(segment):
+    """
+    Check if a text segment begins with a section heading.
+    Returns (heading, body_text).
+    """
+    lines = segment.splitlines()
+    for index, line in enumerate(lines[:3]):
+        heading = detect_section_heading(line)
+        if heading:
+            return heading
+    return None
+
 
 def split_into_sentences(text):
     """
@@ -99,7 +146,7 @@ def create_text_segments(text):
 # CHUNK GENERATION
 # ==================================================
 
-def create_page_chunks(page, document_id):
+def create_page_chunks(page, document_id, initial_heading=None):
 
     page_number = page["page_number"]
 
@@ -109,17 +156,18 @@ def create_page_chunks(page, document_id):
     ).strip()
 
     if not text:
-        return []
+        return [], initial_heading
 
     segments = create_text_segments(text)
 
     chunks = []
-
     current_segments = []
     current_length = 0
+    current_heading = initial_heading
+    chunk_heading = initial_heading
 
     def save_chunk():
-
+        nonlocal chunk_heading
         if not current_segments:
             return
 
@@ -131,6 +179,8 @@ def create_page_chunks(page, document_id):
             if len(merged_text) <= CHUNK_SIZE:
                 previous_chunk["text"] = merged_text
                 previous_chunk["metadata"]["character_count"] = len(merged_text)
+                if not previous_chunk["metadata"].get("section_heading") and chunk_heading:
+                    previous_chunk["metadata"]["section_heading"] = chunk_heading
                 return
 
         chunk_id = (
@@ -139,35 +189,31 @@ def create_page_chunks(page, document_id):
         )
 
         chunks.append({
-
             "chunk_id": chunk_id,
-
             "document_id": document_id,
-
             "chunk_type": "text",
-
             "page_start": page_number,
-
             "page_end": page_number,
-
             "text": chunk_text,
-
             "metadata": {
                 "character_count": len(chunk_text),
-                "source_file": page.get("text_source")
+                "source_file": page.get("text_source"),
+                "section_heading": chunk_heading or current_heading
             }
-
         })
 
     for segment in segments:
+        detected = extract_leading_heading(segment)
+        if detected:
+            current_heading = detected
+            if not current_segments:
+                chunk_heading = detected
 
         if (
             current_length + len(segment) > CHUNK_SIZE
             and current_segments
         ):
-
             previous_segments = current_segments.copy()
-
             save_chunk()
 
             # Preserve a small amount of previous context.
@@ -175,32 +221,30 @@ def create_page_chunks(page, document_id):
             overlap_length = 0
 
             for old_segment in reversed(previous_segments):
-
                 if overlap_length + len(old_segment) > CHUNK_OVERLAP:
                     break
-
                 overlap_segments.insert(0, old_segment)
-
                 overlap_length += len(old_segment)
 
             current_segments = overlap_segments
-            current_length = sum(
-                len(s) for s in current_segments
-            )
+            current_length = sum(len(s) for s in current_segments)
+            chunk_heading = current_heading
 
         current_segments.append(segment)
         current_length += len(segment)
+        if chunk_heading is None and current_heading:
+            chunk_heading = current_heading
 
     save_chunk()
 
-    return chunks
+    return chunks, current_heading
 
 
 # ==================================================
 # TABLE CHUNKS
 # ==================================================
 
-def create_table_chunks(page, document_id):
+def create_table_chunks(page, document_id, section_heading=None):
 
     chunks = []
 
@@ -239,7 +283,9 @@ def create_table_chunks(page, document_id):
 
                 "source_file": table.get("source_file"),
 
-                "columns": table.get("columns", [])
+                "columns": table.get("columns", []),
+
+                "section_heading": section_heading
 
             }
 
@@ -266,17 +312,20 @@ def chunk_document(input_path):
         raise ValueError(f"Missing document_id in {input_path}")
 
     all_chunks = []
+    active_heading = None
 
     for page in document.get("pages", []):
 
-        text_chunks = create_page_chunks(
+        text_chunks, active_heading = create_page_chunks(
             page,
-            document_id
+            document_id,
+            initial_heading=active_heading
         )
 
         table_chunks = create_table_chunks(
             page,
-            document_id
+            document_id,
+            section_heading=active_heading
         )
 
         all_chunks.extend(text_chunks)

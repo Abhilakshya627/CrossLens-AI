@@ -1,4 +1,5 @@
 
+import base64
 import json
 import math
 import os
@@ -14,7 +15,8 @@ class OllamaClient:
         base_url=None,
         embedding_model=None,
         timeout=300,
-        think=None
+        think=None,
+        vision_model=None
     ):
 
         self.model = model or os.getenv("OLLAMA_MODEL", "qwen3.5:4b")
@@ -32,6 +34,9 @@ class OllamaClient:
             "OLLAMA_EMBEDDING_MODEL",
             "nomic-embed-text"
         )
+        self.vision_model = vision_model or os.getenv(
+            "OLLAMA_VISION_MODEL"
+        ) or self.model
         self.timeout = timeout
         if think is None and self.model.casefold().startswith("qwen3"):
             configured_think = os.getenv("OLLAMA_THINK", "false").strip().casefold()
@@ -160,6 +165,69 @@ class OllamaClient:
             raise RuntimeError(f"Ollama embedding API error: {error}") from error
         except (KeyError, TypeError, ValueError) as error:
             raise RuntimeError(f"Invalid embedding response from Ollama: {error}") from error
+
+    def analyze_image(self, image_bytes, prompt="Describe the contents of this image in detail.", model=None):
+        if not image_bytes:
+            raise ValueError("Image bytes cannot be empty.")
+        if not prompt or not isinstance(prompt, str):
+            raise ValueError("A non-empty prompt is required for image analysis.")
+
+        target_model = model or self.vision_model or self.model
+        b64_image = base64.b64encode(image_bytes).decode("ascii")
+
+        payload = {
+            "model": target_model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": prompt,
+                    "images": [b64_image]
+                }
+            ],
+            "stream": False,
+            "options": {
+                "temperature": 0.2
+            }
+        }
+
+        try:
+            response = requests.post(
+                self.chat_url,
+                json=payload,
+                timeout=self.timeout
+            )
+            # If specified model is not found in Ollama, automatically retry with self.model
+            if response.status_code == 404 and target_model != self.model:
+                payload["model"] = self.model
+                target_model = self.model
+                response = requests.post(
+                    self.chat_url,
+                    json=payload,
+                    timeout=self.timeout
+                )
+
+            response.raise_for_status()
+            result = response.json()
+            content = result.get("message", {}).get("content", "")
+            if not content:
+                raise RuntimeError("Vision model returned an empty description.")
+            return {
+                "model": target_model,
+                "prompt": prompt,
+                "analysis": content.strip()
+            }
+        except requests.exceptions.ConnectionError as error:
+            raise RuntimeError(
+                f"Cannot connect to Ollama for vision analysis ({target_model}). Make sure Ollama is running."
+            ) from error
+        except requests.exceptions.Timeout as error:
+            raise RuntimeError(
+                f"Vision analysis request timed out for model {target_model}."
+            ) from error
+        except requests.exceptions.RequestException as error:
+            raise RuntimeError(
+                f"Ollama vision analysis error ({target_model}): {error}"
+            ) from error
 
     def check_connection(self):
 

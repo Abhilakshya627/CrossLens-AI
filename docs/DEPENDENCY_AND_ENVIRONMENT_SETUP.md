@@ -29,7 +29,9 @@ in this workspace; the minimum supported Python version is not yet declared.
 | Ollama for Windows | Local chat and embedding model serving | CLI 0.40.16 installed; `ollama list` succeeded | Install from [ollama.com/download/windows](https://ollama.com/download/windows); verify `ollama --version` |
 | `qwen3.5:4b` | Default chat, structured generation, and verification explanation | Present locally; a real structured JSON request succeeded with `think: false` | `ollama pull qwen3.5:4b`; verify `ollama show qwen3.5:4b` |
 | `nomic-embed-text:latest` | Dedicated retrieval embeddings | Present locally; real `/api/embed` returned 768 finite dimensions | `ollama pull nomic-embed-text`; verify `ollama show nomic-embed-text` |
-| `llava` | Future vision-language analysis | Not present in the observed `ollama list`; not used by the app | Do not download until a visual workflow and capability test are implemented |
+| `qwen3.5:4b` | Vision-language image and photograph analysis | Optional / on-demand; supports vision and is used by `analyze_image` | `ollama pull qwen3.5:4b`; verify `ollama show qwen3.5:4b` |
+
+`OLLAMA_VISION_MODEL=qwen3.5:4b` is the default configured vision model. When an image is analyzed via the API or UI, the application routes the image bytes (base64-encoded) to the configured vision model via Ollama. If the model is not installed, the application reports a descriptive error without crashing.
 
 `OLLAMA_THINK=false` is the default for Qwen-family structured output. A direct
 probe with a small generation budget and thinking enabled produced empty visible
@@ -52,7 +54,7 @@ benchmark.
 
 | Tool | Purpose | Status observed | Required now? |
 |---|---|---|---|
-| Git for Windows | Version control/checkpoints | `git` was not on PATH and this workspace did not report as a Git repository | Not required to run the app; recommended before future source changes. Install from [git-scm.com](https://git-scm.com/download/win), then verify `git --version` |
+| Git for Windows | Version control/checkpoints | Installed at `C:\Program Files\Git\cmd\git.exe`; local repository initialized and active | Yes; used for project tracking and version checkpoints |
 | Node.js | Frontend tooling if a build-based framework is later adopted | `node` was not on PATH | Not required for the current static frontend. Install from [nodejs.org](https://nodejs.org/en/download) only if a frontend toolchain is introduced |
 | Docker Desktop | Optional local service orchestration | `docker --version` succeeded (29.9.3); daemon status was not tested | Not required by the current app. Install from [Docker Desktop for Windows](https://docs.docker.com/desktop/setup/install/windows-install/) if needed |
 
