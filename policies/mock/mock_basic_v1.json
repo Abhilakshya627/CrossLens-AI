@@ -1,0 +1,15 @@
+{
+  "policy_id": "BASIC-01",
+  "policy_name": "MOCK Basic Home Policy",
+  "version": "1.0",
+  "effective_from": "2026-01-01",
+  "effective_to": "2026-06-30",
+  "currency": "USD",
+  "deductible": "500.00",
+  "coinsurance_pct": "10",
+  "coverage_limit": "25000.00",
+  "exclusions": [
+    "Flood damage",
+    "Wear and tear"
+  ]
+}

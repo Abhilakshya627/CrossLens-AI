@@ -3,6 +3,7 @@ import logging
 import re
 import shutil
 import uuid
+from datetime import date
 from pathlib import Path
 
 from document_builder import process_pdf
@@ -18,6 +19,7 @@ from processing.multi_format import (
 
 from .config import Settings
 from .deterministic_engine import DeterministicEngine
+from .mandatory_checks import run_checks
 from .privacy import ConversationDeletionService
 from .storage import Store
 
@@ -30,6 +32,20 @@ OUTCOMES = {
     "INSUFFICIENT EVIDENCE",
     "REQUIRES HUMAN REVIEW"
 }
+
+
+DOCUMENT_ROLES = ("claim_form", "policy", "amendment", "estimate", "photo")
+POLICY_FIELDS = (
+    "policy_version",
+    "effective_from",
+    "effective_to",
+    "parent_policy_document_id"
+)
+
+
+NO_POLICY_SELECTED = (
+    "No policy version is selected for this bundle. Select a policy version and try again."
+)
 
 
 class PayloadTooLargeError(ValueError):
@@ -63,7 +79,8 @@ class CrossLensService:
             progress_callback=progress_callback
         )
 
-    def ingest_document(self, filename, content, *, conversation_id=None, progress_callback=None):
+    def ingest_document(self, filename, content, *, conversation_id=None, role=None, progress_callback=None):
+        self.validate_role(role)
         if not filename:
             raise ValueError("A filename is required.")
         suffix = Path(filename).suffix.casefold()
@@ -87,7 +104,9 @@ class CrossLensService:
         upload_path = self.upload_dir / f"{document_id}{suffix}"
         work_path = self.work_dir / document_id
         upload_path.write_bytes(content)
-        self.store.create_document(document_id, safe_filename, conversation_id=conversation_id)
+        self.store.create_document(
+            document_id, safe_filename, conversation_id=conversation_id, role=role
+        )
 
         # Auto-update conversation title if it was a default placeholder
         if conversation_id:
@@ -218,6 +237,186 @@ class CrossLensService:
         document["knowledge"] = self.store.get_document_knowledge(document_id)
         return document
 
+    @staticmethod
+    def validate_role(role):
+        if role is not None and role not in DOCUMENT_ROLES:
+            raise ValueError(f"role must be one of: {', '.join(DOCUMENT_ROLES)}.")
+
+    def update_document_details(self, document_id, changes):
+        document = self.store.get_document(document_id)
+        if document is None:
+            raise KeyError("Document not found.")
+        allowed = ("role", *POLICY_FIELDS)
+        if not changes or set(changes) - set(allowed):
+            raise ValueError(f"Provide one or more of: {', '.join(allowed)}.")
+
+        details = {field: changes.get(field, document[field]) for field in allowed}
+        role = details["role"]
+        self.validate_role(role)
+        if role not in ("policy", "amendment"):
+            # Version details only make sense on policies and amendments.
+            details.update(dict.fromkeys(POLICY_FIELDS))
+        else:
+            version = details["policy_version"]
+            if version is not None and (not isinstance(version, str) or not version.strip()):
+                raise ValueError("policy_version must be a non-empty string.")
+            self._validate_effective_dates(details["effective_from"], details["effective_to"])
+            parent_id = changes.get("parent_policy_document_id")
+            if parent_id is not None:
+                self._validate_parent_policy(document, role, parent_id)
+            if role == "policy":
+                details["parent_policy_document_id"] = None
+
+        self.store.update_document_details(document_id, details)
+        return self.store.get_document(document_id)
+
+    @staticmethod
+    def _validate_effective_dates(effective_from, effective_to):
+        parsed = []
+        for field, value in (("effective_from", effective_from), ("effective_to", effective_to)):
+            if value is None:
+                parsed.append(None)
+                continue
+            try:
+                day = date.fromisoformat(value)
+            except (TypeError, ValueError):
+                day = None
+            if day is None or day.isoformat() != value:
+                raise ValueError(f"{field} must be a valid date in YYYY-MM-DD format.")
+            parsed.append(day)
+        start, end = parsed
+        if end and not start:
+            raise ValueError("effective_to requires effective_from.")
+        if end and end <= start:
+            raise ValueError("effective_to must be after effective_from.")
+
+    def _validate_parent_policy(self, document, role, parent_id):
+        if role != "amendment":
+            raise ValueError("Only an amendment can have a parent policy.")
+        parent = self.store.get_document(parent_id) if isinstance(parent_id, str) else None
+        if (
+            parent is None
+            or parent["role"] != "policy"
+            or parent["conversation_id"] != document["conversation_id"]
+        ):
+            raise ValueError(
+                "parent_policy_document_id must be a policy document in the same conversation."
+            )
+
+    def create_bundle(self, conversation_id, name, claim_number=None):
+        if not self.store.conversation_exists(conversation_id):
+            raise KeyError("Conversation not found.")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("name must be a non-empty string.")
+        if claim_number is not None and not isinstance(claim_number, str):
+            raise ValueError("claim_number must be a string.")
+        bundle_id = uuid.uuid4().hex
+        self.store.create_bundle(bundle_id, conversation_id, name.strip(), claim_number)
+        return self.get_bundle(bundle_id)
+
+    def get_bundle(self, bundle_id):
+        bundle = self.store.get_bundle(bundle_id)
+        if bundle is None:
+            raise KeyError("Bundle not found.")
+        documents = self.store.list_documents(conversation_id=bundle["conversation_id"])
+        return self._with_documents(bundle, documents)
+
+    def list_bundles(self, conversation_id):
+        if not self.store.conversation_exists(conversation_id):
+            raise KeyError("Conversation not found.")
+        documents = self.store.list_documents(conversation_id=conversation_id)
+        return [
+            self._with_documents(bundle, documents)
+            for bundle in self.store.list_bundles(conversation_id)
+        ]
+
+    @staticmethod
+    def _with_documents(bundle, documents):
+        grouped = {role: [] for role in (*DOCUMENT_ROLES, "unassigned")}
+        for document in documents:
+            if document["bundle_id"] == bundle["id"]:
+                grouped[document["role"] or "unassigned"].append(document)
+        return {**bundle, "documents": grouped}
+
+    def delete_bundle(self, bundle_id):
+        if not self.store.delete_bundle(bundle_id):
+            raise KeyError("Bundle not found.")
+
+    def attach_document(self, bundle_id, document_id):
+        bundle = self.get_bundle(bundle_id)
+        if not isinstance(document_id, str) or not document_id:
+            raise ValueError("document_id must be a non-empty string.")
+        document = self.store.get_document(document_id)
+        if document is None:
+            raise KeyError("Document not found.")
+        if document["conversation_id"] != bundle["conversation_id"]:
+            raise ValueError("The document belongs to another conversation.")
+        if document["bundle_id"] not in (None, bundle_id):
+            raise ValueError("The document is already attached to another bundle.")
+        self.store.attach_document(bundle_id, document_id)
+        return self.get_bundle(bundle_id)
+
+    def select_policy(self, bundle_id, changes):
+        bundle = self.get_bundle(bundle_id)
+        if set(changes) != {"selected_policy_document_id"}:
+            raise ValueError("Provide selected_policy_document_id.")
+        document_id = changes["selected_policy_document_id"]
+        policy_ids = [document["id"] for document in bundle["documents"]["policy"]]
+        if document_id is not None and document_id not in policy_ids:
+            raise ValueError("The selected document must be a policy in this bundle.")
+        self.store.select_policy(bundle_id, document_id)
+        return self.get_bundle(bundle_id)
+
+    def list_bundle_policies(self, bundle_id):
+        bundle = self.get_bundle(bundle_id)
+        selected = bundle["selected_policy_document_id"]
+        return {
+            "selected_policy_document_id": selected,
+            "policies": [
+                {
+                    "document_id": document["id"],
+                    "filename": document["filename"],
+                    "policy_version": document["policy_version"],
+                    "effective_from": document["effective_from"],
+                    "effective_to": document["effective_to"],
+                    "selected": document["id"] == selected
+                }
+                for document in bundle["documents"]["policy"]
+            ]
+        }
+
+    def review_bundle(self, bundle_id):
+        bundle = self.get_bundle(bundle_id)
+        return {"bundle_id": bundle_id, "checks": run_checks(bundle, self.store)}
+
+    def _bundle_scope(self, bundle_id, conversation_id, document_ids):
+        """Return the bundle's conversation and searchable documents (None if no policy is selected)."""
+        if not isinstance(bundle_id, str) or not bundle_id:
+            raise ValueError("bundle_id must be a non-empty string.")
+        bundle = self.get_bundle(bundle_id)
+        if conversation_id not in (None, bundle["conversation_id"]):
+            raise ValueError("The bundle belongs to another conversation.")
+        selected = bundle["selected_policy_document_id"]
+        if selected is None:
+            return bundle["conversation_id"], None
+
+        documents = bundle["documents"]
+        allowed = [selected]
+        for role in ("claim_form", "estimate", "photo"):
+            allowed.extend(document["id"] for document in documents[role])
+        allowed.extend(
+            document["id"] for document in documents["amendment"]
+            if document["parent_policy_document_id"] == selected
+        )
+        if document_ids:
+            outside = sorted(set(document_ids) - set(allowed))
+            if outside:
+                raise ValueError(
+                    f"Document id(s) not searchable for the selected policy: {', '.join(outside)}"
+                )
+            allowed = document_ids
+        return bundle["conversation_id"], allowed
+
     def get_pdf_path(self, document_id):
         document = self.store.get_document(document_id)
         if document is None:
@@ -289,8 +488,18 @@ class CrossLensService:
         elif resolved_path.is_file():
             resolved_path.unlink()
 
-    def retrieve(self, query, *, conversation_id=None, document_ids=None, limit=8):
+    def retrieve(self, query, *, conversation_id=None, document_ids=None, bundle_id=None, limit=8):
         query = self._validate_query(query)
+        if bundle_id is not None:
+            conversation_id, document_ids = self._bundle_scope(
+                bundle_id, conversation_id, document_ids
+            )
+            if document_ids is None:
+                return [], {
+                    "mode": "none",
+                    "embedding_warning": None,
+                    "message": NO_POLICY_SELECTED
+                }
         if conversation_id is not None:
             conv_docs = self.store.list_documents(conversation_id=conversation_id)
             if not conv_docs and not document_ids:
@@ -337,8 +546,10 @@ class CrossLensService:
             "quote": chunk["text"]
         }
 
-    def chat(self, query, *, document_ids=None, conversation_id=None):
+    def chat(self, query, *, document_ids=None, conversation_id=None, bundle_id=None):
         query = self._validate_query(query)
+        if bundle_id is not None:
+            conversation_id, _ = self._bundle_scope(bundle_id, conversation_id, document_ids)
         explicit_conversation = conversation_id is not None
         if conversation_id is None:
             conversation_id = uuid.uuid4().hex
@@ -365,10 +576,19 @@ class CrossLensService:
         retrieved, retrieval = self.retrieve(
             query,
             conversation_id=scoped_conv_id,
-            document_ids=document_ids
+            document_ids=document_ids,
+            bundle_id=bundle_id
         )
         if not retrieved:
-            if explicit_conversation and not conv_docs and not document_ids:
+            if retrieval.get("message"):
+                result = {
+                    "conversation_id": conversation_id,
+                    "answer": retrieval["message"],
+                    "status": "INSUFFICIENT EVIDENCE",
+                    "citations": [],
+                    "retrieval": retrieval
+                }
+            elif explicit_conversation and not conv_docs and not document_ids:
                 result = {
                     "conversation_id": conversation_id,
                     "answer": "No documents have been attached to this conversation yet. Please attach or upload documents (PDF, CSV, TXT, or images) to begin analysis.",
@@ -447,15 +667,19 @@ class CrossLensService:
         )
         return result
 
-    def verify(self, claim, *, document_ids=None):
+    def verify(self, claim, *, document_ids=None, bundle_id=None):
         claim = self._validate_query(claim)
-        retrieved, retrieval = self.retrieve(claim, document_ids=document_ids)
+        retrieved, retrieval = self.retrieve(
+            claim, document_ids=document_ids, bundle_id=bundle_id
+        )
         if not retrieved:
             result = {
                 "id": uuid.uuid4().hex,
                 "claim": claim,
                 "status": "INSUFFICIENT EVIDENCE",
-                "reasoning": "No relevant source passages were found in the selected documents.",
+                "reasoning": retrieval.get("message") or (
+                    "No relevant source passages were found in the selected documents."
+                ),
                 "supporting_evidence": [],
                 "contradicting_evidence": [],
                 "qualifying_evidence": [],
@@ -638,10 +862,12 @@ class CrossLensService:
     def _validated_ids(values, valid_ids):
         if not isinstance(values, list):
             return []
-        return list(dict.fromkeys(
-            value for value in values
-            if isinstance(value, str) and value in valid_ids
-        ))
+        # Passages are shown as [ID], and models sometimes return the brackets too.
+        cleaned = [
+            re.sub(r"^\[(.*)\]$", r"\1", value.strip()).strip()
+            for value in values if isinstance(value, str)
+        ]
+        return list(dict.fromkeys(value for value in cleaned if value in valid_ids))
 
     @classmethod
     def _direct_sentence_matches(cls, claim, chunks):

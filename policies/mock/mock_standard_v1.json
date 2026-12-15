@@ -1,0 +1,14 @@
+{
+  "policy_id": "STD-01",
+  "policy_name": "MOCK Standard Home Policy",
+  "version": "1.0",
+  "effective_from": "2026-01-01",
+  "effective_to": "2026-12-31",
+  "currency": "USD",
+  "deductible": "250.00",
+  "coinsurance_pct": "0",
+  "coverage_limit": "50000.00",
+  "exclusions": [
+    "Intentional damage"
+  ]
+}

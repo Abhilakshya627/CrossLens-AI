@@ -160,6 +160,16 @@ class Store(
                     created_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS verifications_created ON verifications(created_at DESC);
+                CREATE TABLE IF NOT EXISTS claim_bundles (
+                    id TEXT PRIMARY KEY,
+                    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    claim_number TEXT,
+                    selected_policy_document_id TEXT REFERENCES documents(id) ON DELETE SET NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS claim_bundles_conversation_id ON claim_bundles(conversation_id);
                 """
             )
             try:
@@ -182,6 +192,20 @@ class Store(
                 connection.execute("ALTER TABLE verifications ADD COLUMN deterministic_json TEXT NOT NULL DEFAULT '{}'")
             except Exception:
                 pass
+            existing = {row["name"] for row in connection.execute("PRAGMA table_info(documents)")}
+            for name, definition in (
+                ("role", "TEXT"),
+                ("bundle_id", "TEXT REFERENCES claim_bundles(id) ON DELETE SET NULL"),
+                ("policy_version", "TEXT"),
+                ("effective_from", "TEXT"),
+                ("effective_to", "TEXT"),
+                ("parent_policy_document_id", "TEXT REFERENCES documents(id) ON DELETE SET NULL"),
+            ):
+                if name not in existing:
+                    connection.execute(f"ALTER TABLE documents ADD COLUMN {name} {definition}")
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS documents_bundle_id ON documents(bundle_id)"
+            )
             connection.execute(
                 """
                 CREATE VIRTUAL TABLE IF NOT EXISTS chunk_search
@@ -189,7 +213,7 @@ class Store(
                 """
             )
 
-    def create_document(self, document_id, filename, conversation_id=None):
+    def create_document(self, document_id, filename, conversation_id=None, role=None):
         now = utc_now()
         with self._connect() as connection:
             if conversation_id:
@@ -202,10 +226,10 @@ class Store(
                 )
             connection.execute(
                 """
-                INSERT INTO documents(id, filename, status, conversation_id, created_at, updated_at)
-                VALUES (?, ?, 'processing', ?, ?, ?)
+                INSERT INTO documents(id, filename, status, conversation_id, role, created_at, updated_at)
+                VALUES (?, ?, 'processing', ?, ?, ?, ?)
                 """,
-                (document_id, filename, conversation_id, now, now)
+                (document_id, filename, conversation_id, role, now, now)
             )
 
     def update_document(
@@ -239,6 +263,95 @@ class Store(
             )
             if connection.total_changes == 0:
                 raise KeyError(f"Unknown document: {document_id}")
+
+    def update_document_details(self, document_id, details):
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE documents
+                SET role = :role,
+                    policy_version = :policy_version,
+                    effective_from = :effective_from,
+                    effective_to = :effective_to,
+                    parent_policy_document_id = :parent_policy_document_id,
+                    updated_at = :now
+                WHERE id = :id
+                """,
+                {**details, "id": document_id, "now": utc_now()}
+            )
+            if details["role"] != "policy":
+                connection.execute(
+                    """
+                    UPDATE claim_bundles SET selected_policy_document_id = NULL
+                    WHERE selected_policy_document_id = ?
+                    """,
+                    (document_id,)
+                )
+                connection.execute(
+                    """
+                    UPDATE documents SET parent_policy_document_id = NULL
+                    WHERE parent_policy_document_id = ?
+                    """,
+                    (document_id,)
+                )
+
+    def create_bundle(self, bundle_id, conversation_id, name, claim_number=None):
+        now = utc_now()
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO claim_bundles(
+                    id, conversation_id, name, claim_number, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (bundle_id, conversation_id, name, claim_number, now, now)
+            )
+
+    def get_bundle(self, bundle_id):
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM claim_bundles WHERE id = ?", (bundle_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def list_bundles(self, conversation_id):
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM claim_bundles
+                WHERE conversation_id = ?
+                ORDER BY created_at DESC
+                """,
+                (conversation_id,)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def delete_bundle(self, bundle_id):
+        with self._connect() as connection:
+            cursor = connection.execute("DELETE FROM claim_bundles WHERE id = ?", (bundle_id,))
+            return cursor.rowcount > 0
+
+    def attach_document(self, bundle_id, document_id):
+        now = utc_now()
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE documents SET bundle_id = ?, updated_at = ? WHERE id = ?",
+                (bundle_id, now, document_id)
+            )
+            connection.execute(
+                "UPDATE claim_bundles SET updated_at = ? WHERE id = ?", (now, bundle_id)
+            )
+
+    def select_policy(self, bundle_id, document_id):
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE claim_bundles
+                SET selected_policy_document_id = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (document_id, utc_now(), bundle_id)
+            )
 
     def add_chunks(self, document_id, chunks, embeddings=None):
         embeddings = embeddings or {}

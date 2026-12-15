@@ -220,6 +220,7 @@ h2 { font: 700 17px -apple-system, sans-serif; letter-spacing: -0.3px; margin-bo
 .document-name { font-size: 13.5px; font-weight: 600; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--ink); }
 .document-detail { color: var(--muted); margin-top: 3px; font-size: 11.5px; }
 .document-actions { display: flex; align-items: center; gap: 10px; }
+.role-select { padding: 4px 6px; border: 1px solid var(--line-strong); border-radius: 4px; background: var(--white); color: var(--ink-secondary); font: inherit; font-size: 12px; }
 
 .status-pill {
   color: var(--teal-deep);
@@ -420,6 +421,7 @@ h2 { font: 700 17px -apple-system, sans-serif; letter-spacing: -0.3px; margin-bo
   border-color: var(--teal-border);
   color: var(--teal-deep);
 }
+.attached-doc-chip .chip-role { font-size: 10px; font-weight: 600; color: var(--teal-deep); background: var(--teal-soft); border-radius: 3px; padding: 1px 5px; }
 .attached-doc-chip .chip-icon { font-size: 12px; color: var(--teal-primary); }
 
 /* Chat Messages Thread */

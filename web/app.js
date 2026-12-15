@@ -15,6 +15,14 @@ const state = {
   isThinking: false
 };
 
+const documentRoles = {
+  claim_form: "Claim form",
+  policy: "Policy",
+  amendment: "Amendment",
+  estimate: "Estimate",
+  photo: "Photo"
+};
+
 const viewTitles = {
   consult: "Consultation",
   library: "Documents",
@@ -250,6 +258,7 @@ function renderAttachedDocsStrip() {
       <div class="attached-doc-chip" data-open-drawer="${escapeHtml(doc.id)}" title="Inspect ${escapeHtml(doc.filename)}">
         <span class="chip-icon">📄</span>
         <span>${escapeHtml(doc.filename)}</span>
+        ${doc.role ? `<span class="chip-role">${documentRoles[doc.role]}</span>` : ""}
       </div>
     `;
   }).join("") + `
@@ -825,6 +834,38 @@ async function triggerVisionAnalysis(docId, imgId, button) {
 // =========================================================================
 // DOCUMENT LIBRARY & OVERVIEW
 // =========================================================================
+function roleSelect(doc) {
+  const options = Object.entries(documentRoles).map(([value, label]) =>
+    `<option value="${value}" ${doc.role === value ? "selected" : ""}>${label}</option>`
+  ).join("");
+  return `
+    <select class="role-select" data-role-document="${escapeHtml(doc.id)}" aria-label="Role of ${escapeHtml(doc.filename)}">
+      <option value="">No role</option>
+      ${options}
+    </select>
+  `;
+}
+
+async function changeDocumentRole(select) {
+  const documentId = select.dataset.roleDocument;
+  select.disabled = true;
+  try {
+    const { document: updated } = await api(`/api/documents/${encodeURIComponent(documentId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ role: select.value || null })
+    });
+    const replace = doc => doc.id === documentId ? { ...doc, ...updated } : doc;
+    state.documents = state.documents.map(replace);
+    state.activeConversationDocs = state.activeConversationDocs.map(replace);
+    showToast("Document role updated.");
+  } catch (error) {
+    showToast(`Could not change role: ${error.message}`, true);
+  }
+  renderDocumentLists();
+  renderAttachedDocsStrip();
+}
+
 function documentRow(document, compact = false) {
   const created = document.created_at ? new Date(document.created_at).toLocaleDateString() : "";
   const details = `${document.page_count || 0} pages · ${document.chunk_count || 0} passages${created ? ` · ${created}` : ""}`;
@@ -840,6 +881,7 @@ function documentRow(document, compact = false) {
         ${document.error ? `<div class="document-detail" style="color:var(--red);">${escapeHtml(document.error)}</div>` : ""}
       </div>
       <div class="document-actions">
+        ${roleSelect(document)}
         ${formatStatus(document.status)}
         ${compact ? "" : openButton}
         ${deleteButton}
@@ -1241,6 +1283,11 @@ document.addEventListener("DOMContentLoaded", () => {
   // Document Search
   const docSearch = document.getElementById("document-search");
   if (docSearch) docSearch.addEventListener("input", renderDocumentLists);
+
+  document.addEventListener("change", event => {
+    const select = event.target.closest("[data-role-document]");
+    if (select) changeDocumentRole(select);
+  });
 
   // Delegated Clicks
   document.addEventListener("click", event => {

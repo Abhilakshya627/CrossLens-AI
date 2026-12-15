@@ -3,6 +3,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import pymupdf
 
@@ -261,6 +262,38 @@ class CrossLensWorkflowTests(unittest.TestCase):
         result = service.chat("What does the policy say about water damage?")
         self.assertEqual(result["status"], "INSUFFICIENT EVIDENCE")
         self.assertEqual(result["citations"], [])
+
+    def test_bracketed_citation_ids_are_accepted_only_when_valid(self):
+        query = "Is water damage subject to a deductible?"
+        valid_id = self.service.retrieve(query)[0][0]["id"]
+        for returned, expected in (
+            (f"[{valid_id}]", [valid_id]),
+            (f" [{valid_id}] ", [valid_id]),
+            ("[invented-source-id]", [])
+        ):
+            reply = {
+                "answer": "Yes.",
+                "citation_ids": [returned],
+                "reasoning": "Stated in the schedule.",
+                "supporting_evidence_ids": [returned],
+                "contradicting_evidence_ids": [],
+                "qualifying_evidence_ids": [],
+                "missing_information": []
+            }
+            with self.subTest(returned=returned), patch.object(
+                self.service.llm, "generate_json",
+                side_effect=[{**reply, "status": "ANSWERED"}, {**reply, "status": "VERIFIED"}]
+            ):
+                chat = self.service.chat(query)
+                verification = self.service.verify(query)
+                self.assertEqual([item["evidence_id"] for item in chat["citations"]], expected)
+                self.assertEqual(
+                    [item["evidence_id"] for item in verification["supporting_evidence"]], expected
+                )
+                self.assertEqual(chat["status"], "ANSWERED" if expected else "INSUFFICIENT EVIDENCE")
+                self.assertEqual(
+                    verification["status"], "VERIFIED" if expected else "REQUIRES HUMAN REVIEW"
+                )
 
     def test_document_deletion_removes_database_and_managed_files(self):
         document = self.documents[0]

@@ -1,0 +1,36 @@
+[
+  {
+    "id": "MC-01",
+    "description": "A policy is selected for the bundle.",
+    "applies_to": [
+      "policy"
+    ],
+    "check_type": "deterministic"
+  },
+  {
+    "id": "MC-02",
+    "description": "The incident date falls inside the selected policy's effective window.",
+    "applies_to": [
+      "claim_form",
+      "policy"
+    ],
+    "check_type": "deterministic"
+  },
+  {
+    "id": "MC-03",
+    "description": "The estimate's line items sum to its stated total.",
+    "applies_to": [
+      "estimate"
+    ],
+    "check_type": "deterministic"
+  },
+  {
+    "id": "MC-04",
+    "description": "A reviewer confirms the policy exclusions were considered.",
+    "applies_to": [
+      "policy",
+      "amendment"
+    ],
+    "check_type": "manual"
+  }
+]

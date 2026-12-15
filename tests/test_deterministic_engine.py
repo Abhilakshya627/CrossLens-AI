@@ -31,6 +31,31 @@ class TestDeterministicEngine(unittest.TestCase):
         self.assertEqual(amounts[1][1], Decimal("800.50"))
         self.assertEqual(amounts[2][1], Decimal("2000.50"))
 
+    def test_amounts_without_commas_are_read_in_full(self):
+        for text, expected in (
+            ("$12500.00", "12500.00"),
+            ("$12,500.00", "12500.00"),
+            ("$1234567", "1234567.00"),
+            ("12500 USD", "12500.00"),
+            ("12500.50", "12500.50"),
+            ("$999", "999.00"),
+            ("$1,000,000", "1000000.00")
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(parse_monetary_amount(text), Decimal(expected))
+        amounts = extract_all_monetary_amounts("Paid $12500.00, then 3000 dollars and $1,250.")
+        self.assertEqual(
+            [amount for _, amount in amounts],
+            [Decimal("12500.00"), Decimal("3000.00"), Decimal("1250.00")]
+        )
+
+        result = DeterministicEngine.evaluate(
+            "The claim of $12500 is within the $5000 policy limit.", [], []
+        )
+        self.assertEqual(result.status, "CONTRADICTED")
+        self.assertEqual(result.calculated_values["claim_amount"], 12500.0)
+        self.assertEqual(result.calculated_values["limit_amount"], 5000.0)
+
     def test_parse_dates(self):
         self.assertEqual(parse_date("2024-06-15"), datetime.date(2024, 6, 15))
         self.assertEqual(parse_date("06/15/2024"), datetime.date(2024, 6, 15))

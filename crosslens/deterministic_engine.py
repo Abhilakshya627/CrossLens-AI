@@ -36,8 +36,8 @@ class DeterministicResult:
 # ----------------------------------------------------------------------
 
 CURRENCY_PATTERN = re.compile(
-    r"(?:\$|USD|EUR|€|GBP|£)\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)|"
-    r"([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)\s*(?:USD|EUR|GBP|dollars|cents)",
+    r"(?:\$|USD|EUR|€|GBP|£)\s*([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)|"
+    r"([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)\s*(?:USD|EUR|GBP|dollars|cents)",
     re.IGNORECASE
 )
 
@@ -64,7 +64,7 @@ def parse_monetary_amount(text: str) -> Optional[Decimal]:
     match = CURRENCY_PATTERN.search(text)
     if not match:
         # Fallback to plain number
-        plain = re.search(r"\b([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)\b", text)
+        plain = re.search(r"\b([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)\b", text)
         if not plain:
             return None
         raw_val = plain.group(1).replace(",", "")

@@ -112,6 +112,19 @@ intermediate working files, vector embeddings, graph nodes, and cascading SQLite
 - **Response:** HTTP 200 with `{"deleted": true, "receipt": {"conversation_id": "...", "status": "DELETED", "deleted_documents": N, "files_removed": M, "verified": true}}`.
 - For full details, see [docs/DATA_PRIVACY_AND_DELETION.md](file:///c:/Users/NITRO%205/OneDrive/Desktop/CrossLensAI/docs/DATA_PRIVACY_AND_DELETION.md).
 
+## Claim bundles and document roles
+
+- `PATCH /api/documents/{id}`: sets any of `role`, `policy_version`, `effective_from`, `effective_to`, `parent_policy_document_id` (uploads also accept a `role` form field).
+- `POST /api/conversations/{id}/bundles`: creates a bundle from `name` and optional `claim_number`.
+- `GET /api/conversations/{id}/bundles`: lists the conversation's bundles.
+- `GET /api/bundles/{id}`: returns a bundle with its documents grouped by role.
+- `PATCH /api/bundles/{id}`: sets `selected_policy_document_id` to a policy in the bundle, or null to clear it.
+- `DELETE /api/bundles/{id}`: deletes the bundle but keeps its documents.
+- `POST /api/bundles/{id}/documents`: attaches `document_id`, which must be in the same conversation and not in another bundle.
+- `GET /api/bundles/{id}/policies`: lists the bundle's policies with version, dates, and which one is selected.
+- `GET /api/bundles/{id}/review`: runs the mandatory checks and returns a status (`passed`, `failed`, `skipped`, `manual`) and reason for each.
+- `POST /api/chat` and `POST /api/verify` accept an optional `bundle_id`, which limits the search to the bundle's claim form, estimate, photos, selected policy, and that policy's amendments.
+
 ## Verifications
 
 ### `GET /api/verifications`

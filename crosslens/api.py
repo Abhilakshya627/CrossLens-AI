@@ -75,6 +75,21 @@ class CrossLensHandler(BaseHTTPRequestHandler):
                 {"documents": self.service.list_documents(conversation_id=conv_id)}
             )
 
+        bundles_match = re.fullmatch(r"/api/conversations/([^/]+)/bundles", path)
+        if bundles_match:
+            return self._respond(
+                lambda: {"bundles": self.service.list_bundles(bundles_match.group(1))}
+            )
+
+        bundle_match = re.fullmatch(r"/api/bundles/([^/]+)(/policies|/review)?", path)
+        if bundle_match:
+            bundle_id, suffix = bundle_match.groups()
+            if suffix == "/review":
+                return self._respond(lambda: self.service.review_bundle(bundle_id))
+            if suffix == "/policies":
+                return self._respond(lambda: self.service.list_bundle_policies(bundle_id))
+            return self._respond(lambda: {"bundle": self.service.get_bundle(bundle_id)})
+
         # Single conversation details
         conv_match = re.fullmatch(r"/api/conversations/([^/]+)", path)
         if conv_match:
@@ -151,6 +166,21 @@ class CrossLensHandler(BaseHTTPRequestHandler):
         if path == "/api/documents":
             return self._upload()
 
+        bundles_match = re.fullmatch(r"/api/conversations/([^/]+)/bundles", path)
+        if bundles_match:
+            def create_bundle():
+                body = self._read_json()
+                return {"bundle": self.service.create_bundle(
+                    bundles_match.group(1), body.get("name"), body.get("claim_number")
+                )}
+            return self._respond(create_bundle, HTTPStatus.CREATED)
+
+        attach_match = re.fullmatch(r"/api/bundles/([^/]+)/documents", path)
+        if attach_match:
+            return self._respond(lambda: {"bundle": self.service.attach_document(
+                attach_match.group(1), self._read_json().get("document_id")
+            )})
+
         # Image vision analysis
         img_analyze_match = re.fullmatch(r"/api/documents/([^/]+)/images/([^/]+)/analyze", path)
         if img_analyze_match:
@@ -180,12 +210,14 @@ class CrossLensHandler(BaseHTTPRequestHandler):
                     result = self.service.chat(
                         body.get("query"),
                         document_ids=document_ids,
-                        conversation_id=body.get("conversation_id")
+                        conversation_id=body.get("conversation_id"),
+                        bundle_id=body.get("bundle_id")
                     )
                 else:
                     result = self.service.verify(
                         body.get("claim"),
-                        document_ids=document_ids
+                        document_ids=document_ids,
+                        bundle_id=body.get("bundle_id")
                     )
                 return self._json(HTTPStatus.OK, result)
             except PayloadTooLargeError as error:
@@ -206,6 +238,17 @@ class CrossLensHandler(BaseHTTPRequestHandler):
         return self._error(HTTPStatus.NOT_FOUND, "Endpoint not found.")
 
     def do_PATCH(self):
+        path = urlsplit(self.path).path
+        doc_match = re.fullmatch(r"/api/documents/([^/]+)", path)
+        if doc_match:
+            return self._respond(lambda: {"document": self.service.update_document_details(
+                doc_match.group(1), self._read_json()
+            )})
+        bundle_match = re.fullmatch(r"/api/bundles/([^/]+)", path)
+        if bundle_match:
+            return self._respond(lambda: {"bundle": self.service.select_policy(
+                bundle_match.group(1), self._read_json()
+            )})
         return self._handle_update_conversation()
 
     def do_PUT(self):
@@ -242,6 +285,13 @@ class CrossLensHandler(BaseHTTPRequestHandler):
                 return self._error(HTTPStatus.NOT_FOUND, "Document not found.")
             return self._json(HTTPStatus.OK, {"deleted": True})
 
+        bundle_match = re.fullmatch(r"/api/bundles/([^/]+)", path)
+        if bundle_match:
+            def delete_bundle():
+                self.service.delete_bundle(bundle_match.group(1))
+                return {"deleted": True}
+            return self._respond(delete_bundle)
+
         conv_match = re.fullmatch(r"/api/conversations/([^/]+)", path)
         if conv_match:
             conv_id = conv_match.group(1)
@@ -272,11 +322,15 @@ class CrossLensHandler(BaseHTTPRequestHandler):
             message = BytesParser(policy=policy.default).parsebytes(envelope)
             upload = None
             form_conversation_id = None
+            role = None
             for part in message.iter_parts():
                 if part.get_filename():
                     upload = part
                 elif part.get_param("name", header="content-disposition") == "conversation_id":
                     form_conversation_id = part.get_payload(decode=True).decode("utf-8", errors="ignore").strip()
+                elif part.get_param("name", header="content-disposition") == "role":
+                    role = part.get_payload(decode=True).decode("utf-8", errors="ignore").strip() or None
+            self.service.validate_role(role)
 
             if upload is None:
                 return self._error(HTTPStatus.BAD_REQUEST, "No document file was provided.")
@@ -292,7 +346,7 @@ class CrossLensHandler(BaseHTTPRequestHandler):
                 job = DEFAULT_JOB_MANAGER.submit(
                     "document_ingestion",
                     lambda cb: self.service.ingest_document(
-                        filename, content, conversation_id=final_conv_id, progress_callback=cb
+                        filename, content, conversation_id=final_conv_id, role=role, progress_callback=cb
                     )
                 )
                 return self._json(HTTPStatus.ACCEPTED, {"job": job.to_dict()})
@@ -300,7 +354,8 @@ class CrossLensHandler(BaseHTTPRequestHandler):
             document = self.service.ingest_document(
                 filename,
                 content,
-                conversation_id=final_conv_id
+                conversation_id=final_conv_id,
+                role=role
             )
             return self._json(HTTPStatus.CREATED, {"document": document})
         except PayloadTooLargeError as error:
@@ -312,6 +367,22 @@ class CrossLensHandler(BaseHTTPRequestHandler):
             return self._error(
                 HTTPStatus.UNPROCESSABLE_ENTITY,
                 f"Document could not be processed: {error}"
+            )
+
+    def _respond(self, action, status=HTTPStatus.OK):
+        try:
+            return self._json(status, action())
+        except PayloadTooLargeError as error:
+            return self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, str(error))
+        except ValueError as error:
+            return self._error(HTTPStatus.BAD_REQUEST, str(error))
+        except KeyError as error:
+            return self._error(HTTPStatus.NOT_FOUND, str(error).strip("'"))
+        except Exception:
+            LOGGER.exception("Request processing failed")
+            return self._error(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                "The request could not be completed."
             )
 
     def _read_json(self):
