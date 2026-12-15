@@ -5,6 +5,10 @@ Maps multimodal documents, chunks, facts, claims, entities, and verifications
 into a structured property graph with explicit provenance and relationship edges:
 - Nodes: (:Document), (:Chunk), (:Fact), (:Claim), (:Entity), (:Verification)
 - Edges: [:CONTAINS], [:ASSERTS], [:MENTIONS], [:SUPPORTS], [:CONTRADICTS], [:QUALIFIES]
+
+STATUS: NOT WIRED IN. Nothing in the application imports or instantiates this
+adapter, no test exercises it, and it has never been run against a live Neo4j
+server. It is a design sketch for a future migration (see docs/ARCHITECTURE.md).
 """
 
 from __future__ import annotations

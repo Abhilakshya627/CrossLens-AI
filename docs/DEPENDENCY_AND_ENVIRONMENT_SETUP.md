@@ -9,18 +9,18 @@ it does not claim that dependencies are installed on another machine.
 
 | Dependency | Purpose | Status observed | Windows setup / verification |
 |---|---|---|---|
-| Python | Application runtime | Python 3.15.2 is used by the workspace `venv`; tests and app imports ran there | Install from [python.org](https://www.python.org/downloads/windows/). Create `.venv` with `py -m venv .venv`; verify `python --version` |
-| PyMuPDF (`pymupdf`) | PDF page/text/image extraction | 1.28.2 installed; real-PDF tests passed | Installed by `python -m pip install -r requirements.txt`; verify `python -c "import pymupdf; print(pymupdf.__doc__)"` |
-| pdfplumber | PDF table extraction | 0.11.10 installed; PDF workflow tests passed | Installed by `requirements.txt`; verify `python -c "import pdfplumber; print(pdfplumber.__version__)"` |
-| pandas | Existing project dependency; not used by the new API path | 3.1.1 installed | Keep while existing scripts need it; reassess before removal |
-| Pillow | Existing project dependency; not used directly by the current API path | 13.0.0 installed | Keep while existing scripts need it; reassess before removal |
-| requests | Ollama HTTP client | 2.34.2 installed | Installed by `requirements.txt`; verify `python -c "import requests; print(requests.__version__)"` |
+| Python | Application runtime | Python 3.13 or newer. Tests passed in fresh venvs on 3.13.5 and 3.14.0 (2026-12-15); 3.15 is not supported yet because `onnxruntime` has no 3.15 wheel | Install from [python.org](https://www.python.org/downloads/windows/). Create `.venv` with `py -m venv .venv`; verify `python --version` |
+| PyMuPDF (`pymupdf`) | PDF page/text/image extraction | pinned 2.2; real-PDF tests passed | Installed by `python -m pip install -r requirements.txt`; verify `python -c "import pymupdf; print(pymupdf.__doc__)"` |
+| pdfplumber | PDF table extraction | pinned 0.11.11; PDF workflow tests passed | Installed by `requirements.txt`; verify `python -c "import pdfplumber; print(pdfplumber.__version__)"` |
+| pandas | Not used anywhere in the code | Removed from `requirements.txt` on 2026-12-15 | None |
+| Pillow | Not imported by this project; required by pdfplumber | Installed transitively | None; not listed directly |
+| requests | Ollama HTTP client | pinned 2.34.2 | Installed by `requirements.txt`; verify `python -c "import requests; print(requests.__version__)"` |
 | SQLite with FTS5 | Structured records, full-text index, persisted vectors | Python SQLite FTS5 creation test passed | Bundled with Python; verify with `python -c "import sqlite3; c=sqlite3.connect(':memory:'); c.execute('create virtual table t using fts5(x)'); print(sqlite3.sqlite_version)"` |
 | Browser | Access the static UI | No Node.js frontend build is required; the UI is served by Python | Start `python -m crosslens.api`; open `http://127.0.0.1:8000` |
 
-`requirements.txt` currently has unpinned package names. A lockfile and tested
-version matrix have not been added. Python 3.15.2 is the only runtime verified
-in this workspace; the minimum supported Python version is not yet declared.
+`requirements.txt` pins the three direct dependencies. Transitive packages
+are not locked. Python 3.13.5 and 3.14.0 were verified with fresh venvs; older
+versions were not tested, so 3.13 is the stated minimum.
 
 ## Ollama and models — required for generated answers
 

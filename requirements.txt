@@ -1,5 +1,7 @@
-pymupdf
-pdfplumber
-pandas
-pillow
-requests
+# Direct runtime dependencies, pinned to the versions the test suite was run against.
+# Requires Python >= 3.13 (full test suite passes in fresh venvs on 3.13.5 and 3.14.0).
+# Python 3.15 is not supported yet: onnxruntime (pulled in by pymupdf) has no 3.15 wheel.
+# Pillow is required by pdfplumber and is installed transitively.
+pymupdf==2.2
+pdfplumber==0.11.11
+requests==2.34.2

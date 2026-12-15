@@ -5,6 +5,10 @@ Implements dedicated semantic vector storage using ChromaDB:
 - Shared chunk identifiers matching PostgreSQL/SQLite
 - Metadata-filtered retrieval across document subsets
 - Cosine distance ranking for semantic chunk search
+
+STATUS: NOT WIRED IN. Nothing in the application imports or instantiates this
+adapter, no test exercises it, and it has never been run against a live ChromaDB
+server. It is a design sketch for a future migration (see docs/ARCHITECTURE.md).
 """
 
 from __future__ import annotations

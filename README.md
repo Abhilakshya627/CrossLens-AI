@@ -5,12 +5,13 @@ PyMuPDF/pdfplumber extraction and normalized-document pipeline, then adds a
 local HTTP API, persistent SQLite storage, hybrid passage retrieval, Ollama
 answer generation, claim-review responses, and a browser UI.
 
-> **Scope and trust:** This repository did not previously contain an API, a
-> frontend, persistent application storage, or automated tests. The current
-> implementation supplies a working local application foundation. Its evidence
-> graph records source-document-to-passage provenance; it does not yet extract a
-> complete ontology of claims/entities or infer typed relationships such as
-> `SUPPORTS` and `CONTRADICTS`. Model-assisted verification is a review aid, not
+> **Scope and trust:** This is a working local, single-user application: SQLite
+> storage, conversation-scoped documents, hybrid retrieval, Ollama chat and claim
+> review, and a browser UI. Knowledge extraction is rule-based (amounts, dates,
+> policy numbers, obligations, exclusions); it is not a complete ontology and does
+> not infer typed relationships such as `SUPPORTS` and `CONTRADICTS`. The
+> PostgreSQL/ChromaDB/Neo4j adapters under `crosslens/repositories/` are unused,
+> untested design sketches. Model-assisted verification is a review aid, not
 > a legal, financial, medical, or insurance decision.
 
 ## Architecture
@@ -57,8 +58,8 @@ AI-generated entity/claim relationships are represented as verified facts.
 
 ## Requirements
 
-- Python 3.15.2 was used for current verification; the supported minimum has not yet been established
-- The packages listed in `requirements.txt`
+- Python 3.13 or newer. The full test suite passes in fresh venvs on 3.13.5 and 3.14.0. Python 3.15 is not supported yet (`onnxruntime`, a `pymupdf` dependency, has no 3.15 wheel)
+- The packages listed in `requirements.txt` (pinned: `pymupdf`, `pdfplumber`, `requests`)
 - Ollama for generated answers and claim review
 - An Ollama chat model (default `qwen3.5:4b`)
 - An Ollama embedding model (default `nomic-embed-text`)
@@ -178,7 +179,7 @@ isolated per-document output locations.
 
 ## Tests
 
-Run the standard-library test suite (the tests generate small PDFs locally):
+Run the standard-library test suite (39 tests; they generate small PDFs locally):
 
 ```powershell
 python -m unittest -v
@@ -220,11 +221,13 @@ what the document states.
 - [x] Add a responsive local UI for library, page inspection, chat, verification,
   and provenance browsing.
 - [x] Add end-to-end offline tests for the implemented local workflow.
-- [ ] Add robust section-heading detection and structure-aware chunk metadata.
-- [ ] Add AI-extracted structured claims/entities with quote-level validation and
+- [x] Add section-heading detection and structure-aware chunk metadata (rule-based).
+- [x] Add rule-based extraction of facts/entities with exact evidence quotes.
+- [ ] Add model-assisted claim/entity extraction with quote-level validation and
   persisted typed relationships across documents.
-- [ ] Add async/background jobs, cancellation, progress reporting, and retry
-  policies for large PDFs/model calls.
+- [x] Add in-process async ingestion jobs with progress reporting
+  (`POST /api/documents?async=true`, `/api/jobs`).
+- [ ] Add job retry policies and cancellation for large PDFs/model calls.
 - [ ] Add authentication/authorization before any non-local deployment.
 - [ ] Add model-quality evaluation, a browser-driven UI suite, and performance
   tests against large document collections.

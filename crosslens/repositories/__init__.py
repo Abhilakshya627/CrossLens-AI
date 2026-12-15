@@ -1,6 +1,9 @@
 """
 CrossLens AI Repositories Package.
 
+STATUS: only `interfaces` is used by the application (crosslens.storage). The
+Postgres/Chroma/Neo4j adapters are unwired, untested design sketches.
+
 Exports target enterprise storage interfaces and adapters:
 - Interfaces: DocumentRepository, VectorRepository, KnowledgeGraphRepository,
   VerificationRepository, ConversationRepository

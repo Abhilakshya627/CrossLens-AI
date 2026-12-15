@@ -6,6 +6,10 @@ Implements structured application storage on PostgreSQL with:
 - Native JSONB support for document metadata and verification findings
 - Full foreign key constraints with cascading deletes
 - Shared UUID identity mapped across ChromaDB and Neo4j
+
+STATUS: NOT WIRED IN. Nothing in the application imports or instantiates this
+adapter, no test exercises it, and it has never been run against a live PostgreSQL
+server. It is a design sketch for a future migration (see docs/ARCHITECTURE.md).
 """
 
 from __future__ import annotations

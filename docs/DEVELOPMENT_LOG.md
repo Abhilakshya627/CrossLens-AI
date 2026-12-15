@@ -1,5 +1,23 @@
 # Development log
 
+## 2026-12-15 — documentation reconciliation, pinned dependencies, unused-code labelling
+
+- **Tests:** the suite is **39 tests across 7 modules** (7 `test_api`, 3 `test_conversation_privacy`,
+  13 `test_crosslens_workflow`, 8 `test_deterministic_engine`, 2 `test_document_understanding`,
+  4 `test_multi_format_and_jobs`, 2 `test_ollama_client`). Earlier entries below that say 17, 22, 35 or 38
+  were correct on their own dates; 39 is the current count. `PROJECT_STATUS.md` and `README.md` now agree.
+- **Dependencies:** `requirements.txt` pins `pymupdf==2.2`, `pdfplumber==0.11.11`, `requests==2.34.2`.
+  `pandas` removed (never imported). `pillow` removed as a direct dependency (not imported by this
+  project; `pdfplumber` installs it).
+- **Python version:** fresh venvs on Python 3.13.5 and 3.14.0 install `requirements.txt` and pass all 39
+  tests. Python 3.15.3 fails at install (`onnxruntime`, required by `pymupdf` 2.2, has no wheel), so the
+  earlier "Python 3.15.2 verified" statement is withdrawn. Minimum stated as 3.13 (older versions untested).
+- **Unused code:** `crosslens/repositories/{postgres,chromadb,neo4j}.py` are imported by nothing but the
+  package `__init__`, have no tests, and were never run against live servers. They are kept and labelled
+  as unwired design sketches. `interfaces.py` is used by `crosslens/storage.py`.
+- **Corrected claims:** vision default is `qwen3.5:4b` (not LLaVA); README roadmap now marks section
+  chunking, rule-based fact extraction and async jobs as done.
+
 ## 2026-11-22 — chat-first conversational workspace, strict conversation isolation, and verified 9-stage deletion service
 
 - **Modules affected:** `crosslens/privacy.py`, `crosslens/storage.py`, `crosslens/service.py`,

@@ -1,7 +1,7 @@
 # CrossLens AI project status
 
-Last inspected: 2026-11-22  
-Last local test run: 38 tests passed across 7 test suites (details in `DEVELOPMENT_LOG.md`)
+Last inspected: 2026-12-15  
+Last local test run: 39 tests passed across 7 test modules, on Python 3.13.5 and 3.14.0 in fresh venvs (details in `DEVELOPMENT_LOG.md`)
 
 ## Current architecture
 
@@ -11,8 +11,8 @@ CrossLens AI is an enterprise-grade multimodal document intelligence, consultati
 - **Deterministic 9-Stage Deletion Protocol**: Centralized `ConversationDeletionService` executing permanent destruction of disk files, vector embeddings, graph subgraphs, and cascading relational records, with verified post-deletion zero-orphan validation and structured audit receipts.
 - **Backend Service Layer**: Python HTTP REST service with synchronous and asynchronous execution modes, thread-safe background job queue (`crosslens/jobs.py`), and multi-format document parser (`processing/multi_format.py`).
 - **Deterministic Logic Engine**: Zero-hallucination arithmetic and rule evaluation engine (`crosslens/deterministic_engine.py`) calculating insurance deductibles, policy limits, coinsurance, line-item summations, and temporal coverage windows with mathematical precision.
-- **Repository Architecture**: Formal repository protocols (`DocumentRepository`, `VectorRepository`, `KnowledgeGraphRepository`, `VerificationRepository`, `ConversationRepository`) implemented by the high-performance local SQLite+FTS5 store, with enterprise adapters for PostgreSQL, ChromaDB, and Neo4j (`crosslens/repositories/`).
-- **Multimodal Intelligence & Vision**: Ollama integration for Qwen (reasoning) and LLaVA (vision inspection), automatic scanned PDF detection and raster image rendering, structured table parsing (CSV/TSV), and permanent media storage.
+- **Repository Architecture**: Formal repository protocols (`DocumentRepository`, `VectorRepository`, `KnowledgeGraphRepository`, `VerificationRepository`, `ConversationRepository`) implemented by the local SQLite+FTS5 store. Draft adapters for PostgreSQL, ChromaDB, and Neo4j exist in `crosslens/repositories/` but are unused and untested.
+- **Multimodal Intelligence & Vision**: Ollama integration for Qwen (reasoning and, by default, vision inspection), automatic scanned PDF detection and raster image rendering, structured table parsing (CSV/TSV), and permanent media storage.
 - **Enterprise Web UI**: Ocean Teal brand identity (`#087F8C`, Cloud Grey `#F3F6F7`, Papaya `#FFB36B`), responsive conversation sidebar with real-time search and renaming, composer with drag-and-drop, 8-stage ingestion progress bar, purposeful AI thinking animation, and slide-out Document Inspector Drawer.
 
 ## Verified working
@@ -53,16 +53,13 @@ CrossLens AI is an enterprise-grade multimodal document intelligence, consultati
   - `POST /api/documents?async=true` accepts files, starts background processing, and returns `202 Accepted` with job ID.
   - `GET /api/jobs` and `GET /api/jobs/{id}` provide real-time step and percentage progress (10% to 100%).
   - UI 8-stage progress bar displays live percentage and current milestone.
-- **Target Enterprise Repository Adapters**:
-  - Repository interfaces defined in `crosslens/repositories/interfaces.py`.
-  - PostgreSQL schema and connection pool adapter in `crosslens/repositories/postgres.py`.
-  - ChromaDB vector collection adapter in `crosslens/repositories/chromadb.py`.
-  - Neo4j Cypher knowledge graph adapter in `crosslens/repositories/neo4j.py`.
-  - SQLite+FTS5 store implements all 5 repository protocols with shared identifiers.
+- **Repository interfaces**:
+  - Protocols defined in `crosslens/repositories/interfaces.py` and implemented by the SQLite+FTS5 store (the only backend in use).
+  - NOT verified: the PostgreSQL, ChromaDB, and Neo4j adapters (`postgres.py`, `chromadb.py`, `neo4j.py`) are unwired design sketches. No code or test uses them, and they have never run against a live server.
 - **Hierarchical Section Chunking**:
   - Numbered sections, clause titles, ALL-CAPS headings, and markdown headers are tracked across chunk boundaries and preserved in chunk metadata.
 - **Multimodal AI & Vision Layer**:
-  - `analyze_image` in `OllamaClient` using LLaVA.
+  - `analyze_image` in `OllamaClient` using the configured vision model (default `qwen3.5:4b`).
   - Binary image serving via `GET /api/documents/{id}/images/{img}`.
   - Vision analysis via `POST /api/documents/{id}/images/{img}/analyze`.
 - **Relational Knowledge Network**:
@@ -70,19 +67,18 @@ CrossLens AI is an enterprise-grade multimodal document intelligence, consultati
   - Deterministic knowledge extraction extracting obligations, exclusions, coverage claims, temporal anchors, and financial values.
   - Multi-node evidence graph (`document`, `source_passage`, `entity`, `fact`, `claim`) with `CONTAINS`, `MENTIONS`, `ASSERTS` edges.
 - **Automated Test Suite**:
-  - 38 automated tests passing cleanly across 7 test modules: `test_document_understanding.py`, `test_ollama_client.py`, `test_crosslens_workflow.py`, `test_deterministic_engine.py`, `test_multi_format_and_jobs.py`, `test_api.py`, and `test_conversation_privacy.py`.
+  - 39 automated tests passing cleanly across 7 test modules: `test_document_understanding.py`, `test_ollama_client.py`, `test_crosslens_workflow.py`, `test_deterministic_engine.py`, `test_multi_format_and_jobs.py`, `test_api.py`, and `test_conversation_privacy.py`.
 
 ## Partially implemented / Next Steps
 
-- **Enterprise Driver Deployment**: The repository adapters (`PostgresStore`, `ChromaVectorStore`, `Neo4jGraphStore`) are implemented and ready; active deployment requires live PostgreSQL, ChromaDB, and Neo4j server instances and installing `psycopg2`, `chromadb`, and `neo4j` drivers.
+- **Enterprise backends**: `PostgresStore`, `ChromaVectorStore`, and `Neo4jGraphStore` are unused drafts. Using them would require wiring them into the service, adding tests, live servers, and the `psycopg2`, `chromadb`, and `neo4j` drivers.
 - **Authentication & Multi-Tenant Access Control**: Planned for future phase; currently operates in single-tenant local workspace mode.
 - **Distributed Celery / Redis Queue**: Current background jobs run in-process via `JobManager`; distributed tasks for massive multi-node worker clusters can be connected via Redis/Celery.
 
 ## Environment and dependencies
 
-- Python 3.15.2 in `.\venv`.
-- Git for Windows active at `C:\Program Files\Git\cmd\git.exe`.
-- PyMuPDF 1.28.2.
+- Python 3.13 or newer (tested on 3.13.5 and 3.14.0; 3.15 not supported yet).
+- Pinned in `requirements.txt`: PyMuPDF 2.2, pdfplumber 0.11.11, requests 2.34.2.
 - SQLite 3 with FTS5 and WAL mode active.
-- Ollama local server configurable for Qwen and LLaVA.
-- 35 automated unit/integration tests verified passing.
+- Ollama local server with `qwen3.5:4b` (chat and vision) and `nomic-embed-text`.
+- 39 automated unit/integration tests verified passing.

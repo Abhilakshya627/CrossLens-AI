@@ -6,6 +6,10 @@ Enforces a consistent multi-database identity and contracts across:
 - ChromaDB (semantic vector storage and retrieval)
 - Neo4j (graph knowledge network and evidence provenance)
 - SQLite (local zero-dependency development and testing)
+
+STATUS: ACTIVE. crosslens.storage.Store imports these protocols and implements
+them. Only the SQLite implementation exists in use; the PostgreSQL/ChromaDB/Neo4j
+adapters in this package are unused (see their module docstrings).
 """
 
 from __future__ import annotations
