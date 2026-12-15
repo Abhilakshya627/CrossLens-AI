@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import labels
 from .repositories.interfaces import (
     ConversationRepository,
     DocumentRepository,
@@ -189,6 +190,30 @@ class Store(
                     CHECK(visible = 1 OR damage = 'not_assessed')
                 );
                 CREATE INDEX IF NOT EXISTS photo_observations_bundle_id ON photo_observations(bundle_id);
+                CREATE TABLE IF NOT EXISTS evidence_links (
+                    id TEXT PRIMARY KEY,
+                    bundle_id TEXT NOT NULL REFERENCES claim_bundles(id) ON DELETE CASCADE,
+                    link_type TEXT NOT NULL,
+                    source_a TEXT NOT NULL,
+                    source_b TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS evidence_links_bundle_id ON evidence_links(bundle_id);
+                CREATE TABLE IF NOT EXISTS findings (
+                    id TEXT PRIMARY KEY,
+                    bundle_id TEXT NOT NULL REFERENCES claim_bundles(id) ON DELETE CASCADE,
+                    kind TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    sources_json TEXT NOT NULL,
+                    formula TEXT,
+                    inputs_json TEXT NOT NULL,
+                    link_ids_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS findings_bundle_id ON findings(bundle_id);
                 CREATE TABLE IF NOT EXISTS photo_errors (
                     bundle_id TEXT NOT NULL REFERENCES claim_bundles(id) ON DELETE CASCADE,
                     document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
@@ -230,6 +255,17 @@ class Store(
             ):
                 if name not in existing:
                     connection.execute(f"ALTER TABLE documents ADD COLUMN {name} {definition}")
+            relation_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(evidence_relations)")
+            }
+            if "link_id" not in relation_columns:
+                connection.execute(
+                    "ALTER TABLE evidence_relations ADD COLUMN "
+                    "link_id TEXT REFERENCES evidence_links(id) ON DELETE CASCADE"
+                )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS evidence_relations_link_id ON evidence_relations(link_id)"
+            )
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS documents_bundle_id ON documents(bundle_id)"
             )
@@ -306,6 +342,7 @@ class Store(
                 """,
                 {**details, "id": document_id, "now": utc_now()}
             )
+            self._clear_document_analysis(connection, document_id)
             if details["role"] != "policy":
                 connection.execute(
                     """
@@ -368,6 +405,7 @@ class Store(
             connection.execute(
                 "UPDATE claim_bundles SET updated_at = ? WHERE id = ?", (now, bundle_id)
             )
+            self._clear_analysis(connection, bundle_id)
 
     def detach_document(self, bundle_id, document_id):
         now = utc_now()
@@ -390,6 +428,7 @@ class Store(
                 """,
                 (document_id, now, bundle_id)
             )
+            self._clear_analysis(connection, bundle_id)
 
     def select_policy(self, bundle_id, document_id):
         with self._connect() as connection:
@@ -401,6 +440,7 @@ class Store(
                 """,
                 (document_id, utc_now(), bundle_id)
             )
+            self._clear_analysis(connection, bundle_id)
 
     def replace_observations(
         self, bundle_id, document_id, image_id, observations, model_name, prompt_version, raw_response
@@ -412,6 +452,7 @@ class Store(
                 "SELECT 1 FROM documents WHERE id = ? AND bundle_id = ?", (document_id, bundle_id)
             ).fetchone():
                 raise ValueError("The photo is no longer in this bundle.")
+            self._clear_analysis(connection, bundle_id)
             for table in ("photo_observations", "photo_errors"):
                 connection.execute(
                     f"DELETE FROM {table} WHERE bundle_id = ? AND document_id = ? AND image_id = ?",
@@ -444,6 +485,105 @@ class Store(
                     for item in observations
                 ]
             )
+
+    @staticmethod
+    def _clear_analysis(connection, bundle_id):
+        """Drop results that no longer match the bundle; graph edges go with their links."""
+        for table in ("evidence_links", "findings"):
+            connection.execute(f"DELETE FROM {table} WHERE bundle_id = ?", (bundle_id,))
+
+    def _clear_document_analysis(self, connection, document_id):
+        row = connection.execute(
+            "SELECT bundle_id FROM documents WHERE id = ?", (document_id,)
+        ).fetchone()
+        if row and row["bundle_id"]:
+            self._clear_analysis(connection, row["bundle_id"])
+
+    def save_analysis(self, bundle_id, links, findings):
+        now = utc_now()
+        relations = {labels.VERIFIED: "supports", labels.CONTRADICTED: "contradicts"}
+        with self._connect() as connection:
+            self._clear_analysis(connection, bundle_id)
+            for link in links:
+                source_a, source_b = link["source_a"], link["source_b"]
+                if not source_a.get("document_id") or not source_b.get("document_id"):
+                    raise ValueError("An evidence link needs a source document on both sides.")
+                connection.execute(
+                    """
+                    INSERT INTO evidence_links(
+                        id, bundle_id, link_type, source_a, source_b, value, status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        link["id"], bundle_id, link["link_type"],
+                        json.dumps(source_a, ensure_ascii=False),
+                        json.dumps(source_b, ensure_ascii=False),
+                        link["value"], link["status"], now
+                    )
+                )
+                if link["status"] not in relations:
+                    continue
+                nodes = [
+                    (source.get("chunk_id") or source["document_id"],
+                     "source_passage" if source.get("chunk_id") else "document")
+                    for source in (source_a, source_b)
+                ]
+                connection.execute(
+                    """
+                    INSERT INTO evidence_relations(
+                        id, document_id, source_id, source_type, relation,
+                        target_id, target_type, evidence_quote, created_at, link_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        f"LINK_{link['id']}", source_a["document_id"], *nodes[0],
+                        relations[link["status"]], *nodes[1], source_a["quote"], now, link["id"]
+                    )
+                )
+            connection.executemany(
+                """
+                INSERT INTO findings(
+                    id, bundle_id, kind, label, summary, sources_json, formula,
+                    inputs_json, link_ids_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        item["id"], bundle_id, item["kind"], item["label"], item["summary"],
+                        json.dumps(item["sources"], ensure_ascii=False), item["formula"],
+                        json.dumps(item["inputs"], ensure_ascii=False),
+                        json.dumps(item["link_ids"]), now
+                    )
+                    for item in findings
+                ]
+            )
+
+    def list_evidence_links(self, bundle_id):
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM evidence_links WHERE bundle_id = ? ORDER BY rowid", (bundle_id,)
+            ).fetchall()
+        return [
+            {
+                **dict(row),
+                "source_a": json.loads(row["source_a"]),
+                "source_b": json.loads(row["source_b"])
+            }
+            for row in rows
+        ]
+
+    def list_findings(self, bundle_id):
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM findings WHERE bundle_id = ? ORDER BY rowid", (bundle_id,)
+            ).fetchall()
+        results = []
+        for row in rows:
+            item = dict(row)
+            for name in ("sources", "inputs", "link_ids"):
+                item[name] = json.loads(item.pop(f"{name}_json"))
+            results.append(item)
+        return results
 
     def save_photo_error(self, bundle_id, document_id, image_id, error):
         with self._connect() as connection:
@@ -986,7 +1126,7 @@ class Store(
                 (
                     record.get("id") or record.get("verification_id") or f"VER_{utc_now()}",
                     record.get("claim", ""),
-                    record.get("status", "REQUIRES HUMAN REVIEW"),
+                    record.get("status", labels.REQUIRES_HUMAN_REVIEW),
                     record.get("reasoning", ""),
                     json.dumps(record.get("supporting_evidence", []), ensure_ascii=False),
                     json.dumps(record.get("contradicting_evidence", []), ensure_ascii=False),
@@ -1065,7 +1205,7 @@ class Store(
             relations_rows = connection.execute(
                 """
                 SELECT id, document_id, source_id, source_type, relation,
-                       target_id, target_type, evidence_quote
+                       target_id, target_type, evidence_quote, link_id
                 FROM evidence_relations
                 ORDER BY id
                 """
@@ -1152,17 +1292,25 @@ class Store(
             })
 
         # Add custom evidence relationships
+        node_ids = {node["id"] for node in nodes}
         for row in relations_rows:
-            edges.append({
+            edge = {
                 "source": row["source_id"],
                 "target": row["target_id"],
                 "type": row["relation"]
-            })
+            }
+            if row["link_id"]:
+                # A document filter can leave out one side of a link.
+                if not {row["source_id"], row["target_id"]} <= node_ids:
+                    continue
+                edge["link_id"] = row["link_id"]
+            edges.append(edge)
 
         return {"nodes": nodes, "edges": edges}
 
     def delete_document(self, document_id):
         with self._connect() as connection:
+            self._clear_document_analysis(connection, document_id)
             connection.execute(
                 "DELETE FROM chunk_search WHERE document_id = ?",
                 (document_id,)

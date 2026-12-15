@@ -126,7 +126,10 @@ intermediate working files, vector embeddings, graph nodes, and cascading SQLite
 - `GET /api/bundles/{id}/review`: runs the mandatory checks and returns a status (`passed`, `failed`, `skipped`, `manual`) and reason for each.
 - `POST /api/bundles/{id}/observations`: runs the vision model on each photo, stores the parts it reports, and returns a count or error per photo. Add `?async=true` to run it as a background job (HTTP 202 with `job`).
 - `GET /api/bundles/{id}/observations`: lists stored observations and the latest errors grouped by photo, plus the running `job` or null.
-- `GET /api/bundles/{id}/evidence-links`: lists each CSV/TSV estimate line with the photos that show that part. `EVIDENCE_FOUND` means the part is visible; check `damage` for its condition.
+- `GET /api/bundles/{id}/evidence-links`: lists each CSV/TSV estimate line with the photos that show that part. The status is `VERIFIED` if a photo shows damage, `REQUIRES HUMAN REVIEW` if the part is visible without clear damage, and `INSUFFICIENT EVIDENCE` if no photo shows it.
+- `POST /api/bundles/{id}/analyze`: links and compares the bundle's documents, then stores and returns the links and findings. It uses stored photo observations and does not run the vision model.
+- `GET /api/bundles/{id}/findings`: lists the stored findings with label, summary, sources, formula, inputs and link IDs. `analyzed_at` is null if the bundle has not been analyzed since it last changed.
+- `GET /api/evidence/graph?bundle_id={id}`: returns the graph for one bundle, including `supports` and `contradicts` edges with their `link_id`.
 - `POST /api/chat` and `POST /api/verify` accept an optional `bundle_id`, which limits the search to the bundle's claim form, estimate, photos, selected policy, and that policy's amendments.
 
 ## Verifications

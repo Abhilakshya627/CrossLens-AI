@@ -133,7 +133,7 @@ class ConversationPrivacyTests(unittest.TestCase):
 
         # In empty conversation, chatting returns helpful no-documents message
         chat_resp_empty = self.service.chat("What is the deductible?", conversation_id=conv_a)
-        self.assertEqual(chat_resp_empty["status"], "NO_DOCUMENTS")
+        self.assertEqual(chat_resp_empty["status"], "INSUFFICIENT EVIDENCE")
         self.assertIn("No documents have been attached", chat_resp_empty["answer"])
 
         # Upload document A into conversation A

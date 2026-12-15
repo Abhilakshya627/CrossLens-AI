@@ -32,8 +32,8 @@ class EvidenceLinkTests(BundleApiTestCase):
         self.assertEqual(
             [(line["description"], line["status"]) for line in result["lines"]],
             [
-                ("Front Bumper", "EVIDENCE_FOUND"),
-                ("Hood", "EVIDENCE_FOUND"),
+                ("Front Bumper", "VERIFIED"),
+                ("Hood", "REQUIRES HUMAN REVIEW"),
                 ("Left headlight", "INSUFFICIENT EVIDENCE")
             ]
         )

@@ -16,11 +16,13 @@ from dataclasses import asdict, dataclass, field
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional, Tuple
 
+from . import labels
+
 
 @dataclass
 class DeterministicResult:
     is_applicable: bool = False
-    status: str = "INSUFFICIENT EVIDENCE"
+    status: str = labels.INSUFFICIENT_EVIDENCE
     rule_type: str = "none"
     formula: str = ""
     calculated_values: Dict[str, Any] = field(default_factory=dict)
@@ -140,7 +142,7 @@ def verify_line_item_summation(
     if not line_items:
         return DeterministicResult(
             is_applicable=True,
-            status="INSUFFICIENT EVIDENCE",
+            status=labels.INSUFFICIENT_EVIDENCE,
             rule_type="summation_audit",
             findings=["No line items provided to sum."]
         )
@@ -159,7 +161,7 @@ def verify_line_item_summation(
     if abs(discrepancy) <= tolerance:
         return DeterministicResult(
             is_applicable=True,
-            status="VERIFIED",
+            status=labels.VERIFIED,
             rule_type="summation_audit",
             formula=formula,
             calculated_values=calculated_values,
@@ -170,7 +172,7 @@ def verify_line_item_summation(
     else:
         return DeterministicResult(
             is_applicable=True,
-            status="CONTRADICTED",
+            status=labels.CONTRADICTED,
             rule_type="summation_audit",
             formula=formula,
             calculated_values=calculated_values,
@@ -249,7 +251,7 @@ def verify_deductible_and_limit(
 
     return DeterministicResult(
         is_applicable=True,
-        status="VERIFIED",
+        status=labels.VERIFIED,
         rule_type="deductible_and_limit",
         formula=formula,
         calculated_values=calculated_values,
@@ -276,7 +278,7 @@ def verify_policy_date_window(
     if incident_date < policy_start:
         return DeterministicResult(
             is_applicable=True,
-            status="CONTRADICTED",
+            status=labels.CONTRADICTED,
             rule_type="temporal_window",
             formula=formula,
             calculated_values=calculated_values,
@@ -287,7 +289,7 @@ def verify_policy_date_window(
     elif incident_date > policy_end:
         return DeterministicResult(
             is_applicable=True,
-            status="CONTRADICTED",
+            status=labels.CONTRADICTED,
             rule_type="temporal_window",
             formula=formula,
             calculated_values=calculated_values,
@@ -298,7 +300,7 @@ def verify_policy_date_window(
     else:
         return DeterministicResult(
             is_applicable=True,
-            status="VERIFIED",
+            status=labels.VERIFIED,
             rule_type="temporal_window",
             formula=formula,
             calculated_values=calculated_values,
@@ -385,32 +387,32 @@ class DeterministicEngine:
 
                 if asserts_exceeds:
                     if is_greater:
-                        status = "VERIFIED"
+                        status = labels.VERIFIED
                         finding = (
                             f"Verified by calculation: Claim amount (${claim_amt:,.2f}) strictly exceeds the "
                             f"{ref_type} (${ref_amt:,.2f}) by ${diff:,.2f}."
                         )
                     else:
-                        status = "CONTRADICTED"
+                        status = labels.CONTRADICTED
                         finding = (
                             f"Contradicted by calculation: Claim amount (${claim_amt:,.2f}) does NOT exceed the "
                             f"{ref_type} (${ref_amt:,.2f}). Difference: ${diff:,.2f}."
                         )
                 elif asserts_within:
                     if is_less or is_equal:
-                        status = "VERIFIED"
+                        status = labels.VERIFIED
                         finding = (
                             f"Verified by calculation: Claim amount (${claim_amt:,.2f}) is within the "
                             f"{ref_type} (${ref_amt:,.2f}) (margin: ${diff:,.2f})."
                         )
                     else:
-                        status = "CONTRADICTED"
+                        status = labels.CONTRADICTED
                         finding = (
                             f"Contradicted by calculation: Claim amount (${claim_amt:,.2f}) exceeds the "
                             f"{ref_type} (${ref_amt:,.2f}) by ${diff:,.2f} and is therefore not within it."
                         )
                 else:
-                    status = "REQUIRES HUMAN REVIEW"
+                    status = labels.REQUIRES_HUMAN_REVIEW
                     finding = f"Comparison of ${claim_amt:,.2f} against {ref_type} (${ref_amt:,.2f}) requires human review."
 
                 return DeterministicResult(
@@ -432,7 +434,7 @@ class DeterministicEngine:
             elif claim_amt is not None and ref_amt is None:
                 return DeterministicResult(
                     is_applicable=True,
-                    status="INSUFFICIENT EVIDENCE",
+                    status=labels.INSUFFICIENT_EVIDENCE,
                     rule_type="numerical_comparison",
                     findings=[
                         f"Claim asserts a comparison against policy {ref_type}, but no {ref_type} amount "
@@ -506,7 +508,7 @@ class DeterministicEngine:
         if ref_amt is None:
             return DeterministicResult(
                 is_applicable=True,
-                status="INSUFFICIENT EVIDENCE",
+                status=labels.INSUFFICIENT_EVIDENCE,
                 rule_type="numerical_comparison",
                 findings=[
                     f"Claim asserts a comparison against policy {ref_type}, but no {ref_type} amount "
@@ -527,26 +529,26 @@ class DeterministicEngine:
 
         if asserts_exceeds:
             if is_greater:
-                status = "VERIFIED"
+                status = labels.VERIFIED
                 finding = f"Claim amount (${claim_amt:,.2f}) strictly exceeds the {ref_type} (${ref_amt:,.2f})."
             else:
-                status = "CONTRADICTED"
+                status = labels.CONTRADICTED
                 finding = (
                     f"Assertion contradicted: Claim amount (${claim_amt:,.2f}) does NOT exceed the "
                     f"{ref_type} (${ref_amt:,.2f})."
                 )
         elif asserts_within:
             if is_less or is_equal:
-                status = "VERIFIED"
+                status = labels.VERIFIED
                 finding = f"Claim amount (${claim_amt:,.2f}) is within the {ref_type} (${ref_amt:,.2f})."
             else:
-                status = "CONTRADICTED"
+                status = labels.CONTRADICTED
                 finding = (
                     f"Assertion contradicted: Claim amount (${claim_amt:,.2f}) exceeds the {ref_type} "
                     f"(${ref_amt:,.2f}) and is not within it."
                 )
         else:
-            status = "REQUIRES HUMAN REVIEW"
+            status = labels.REQUIRES_HUMAN_REVIEW
             finding = f"Comparison of ${claim_amt:,.2f} against {ref_type} (${ref_amt:,.2f}) requires interpretation."
 
         return DeterministicResult(
@@ -595,7 +597,7 @@ class DeterministicEngine:
             else:
                 return DeterministicResult(
                     is_applicable=True,
-                    status="INSUFFICIENT EVIDENCE",
+                    status=labels.INSUFFICIENT_EVIDENCE,
                     rule_type="temporal_window",
                     findings=["No incident date could be parsed to verify the temporal window."]
                 )
@@ -605,7 +607,7 @@ class DeterministicEngine:
         if len(policy_dates) < 2:
             return DeterministicResult(
                 is_applicable=True,
-                status="INSUFFICIENT EVIDENCE",
+                status=labels.INSUFFICIENT_EVIDENCE,
                 rule_type="temporal_window",
                 findings=["Insufficient policy date boundaries (inception/expiration) found in evidence."]
             )
@@ -621,10 +623,10 @@ class DeterministicEngine:
             return result
         elif "after" in claim_lower or "expired" in claim_lower:
             if incident_date > policy_end:
-                result.status = "VERIFIED"
+                result.status = labels.VERIFIED
                 result.findings.append("Verified: Incident indeed occurred after policy expiration.")
             else:
-                result.status = "CONTRADICTED"
+                result.status = labels.CONTRADICTED
                 result.findings.append("Contradicted: Incident occurred before policy expiration.")
             return result
 

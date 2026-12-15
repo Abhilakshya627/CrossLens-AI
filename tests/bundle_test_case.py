@@ -107,6 +107,25 @@ class BundleApiTestCase(unittest.TestCase):
         image.clear_with(120)
         return self.add_file(bundle_id, "photo", filename, image.tobytes("png"))
 
+    def add_claim_form(self, bundle_id, text):
+        document_id = self.add_document("claim_form", text=text)
+        self.attach(bundle_id, document_id)
+        return document_id
+
+    def add_policy(self, bundle_id, text, start="2026-01-01", end="2026-12-31"):
+        document_id = self.add_document("policy", text=text)
+        self.attach(bundle_id, document_id)
+        self.service.update_document_details(
+            document_id, {"effective_from": start, "effective_to": end}
+        )
+        self.service.select_policy(bundle_id, {"selected_policy_document_id": document_id})
+        return document_id
+
+    def analyze(self, bundle_id):
+        status, result = self.send("POST", f"/api/bundles/{bundle_id}/analyze")
+        self.assertEqual(status, 200, result)
+        return result
+
     def observe(self, bundle_id, *replies):
         """Run the photo analysis with fixed model replies, one per photo."""
         outcomes = [

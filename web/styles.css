@@ -957,6 +957,8 @@ h2 { font: 700 17px -apple-system, sans-serif; letter-spacing: -0.3px; margin-bo
 .damage-pill.no { color: var(--green); background: var(--green-soft); }
 .damage-pill.unclear { color: var(--papaya-dark); background: var(--papaya-light); }
 .evidence-photo { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 2px 0; }
+.finding-source { display: flex; align-items: baseline; gap: 8px; padding: 2px 0; }
+.finding-source .text-button { flex-shrink: 0; }
 .evidence-photo a { color: var(--teal-primary); font-weight: 600; text-decoration: none; }
 .photo-progress { display: grid; gap: 6px; margin-bottom: 14px; font-size: 13px; color: var(--ink-secondary); }
 .photo-progress progress { width: 100%; height: 8px; accent-color: var(--teal-primary); }

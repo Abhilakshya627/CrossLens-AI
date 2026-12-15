@@ -17,8 +17,11 @@ from processing.multi_format import (
     handle_scanned_pdf_pages,
 )
 
+from . import labels
+from .analysis import analyze_bundle
 from .config import Settings
 from .deterministic_engine import DeterministicEngine
+from .estimates import TAX_ROW, is_table, read_rows
 from .mandatory_checks import run_checks
 from .observations import PROMPT, PROMPT_VERSION, normalize_part, validate_observations
 from .privacy import ConversationDeletionService
@@ -26,13 +29,6 @@ from .storage import Store
 
 
 LOGGER = logging.getLogger(__name__)
-OUTCOMES = {
-    "VERIFIED",
-    "PARTIALLY VERIFIED",
-    "CONTRADICTED",
-    "INSUFFICIENT EVIDENCE",
-    "REQUIRES HUMAN REVIEW"
-}
 
 
 DOCUMENT_ROLES = ("claim_form", "policy", "amendment", "estimate", "photo")
@@ -396,7 +392,7 @@ class CrossLensService:
 
     def review_bundle(self, bundle_id):
         bundle = self.get_bundle(bundle_id)
-        return {"bundle_id": bundle_id, "checks": run_checks(bundle, self.store)}
+        return {"bundle_id": bundle_id, "checks": run_checks(bundle, self)}
 
     def bundle_images(self, bundle_id):
         """List (photo document, image id) pairs; the id is None if the document has no image."""
@@ -475,11 +471,11 @@ class CrossLensService:
         lines = []
         reasons = [] if estimates else ["The bundle has no estimate."]
         for estimate in estimates:
-            descriptions, reason = self._estimate_descriptions(estimate)
+            estimate_lines, reason = self._estimate_lines(estimate)
             if reason:
                 reasons.append(f"{estimate['filename']}: {reason}")
-            for line_number, description in descriptions:
-                part = normalize_part(description)
+            for line in estimate_lines:
+                part = normalize_part(line["description"])
                 matches = [
                     {
                         "document_id": photo["document_id"],
@@ -493,29 +489,42 @@ class CrossLensService:
                 ]
                 lines.append({
                     "estimate_document_id": estimate["id"],
-                    "line_number": line_number,
-                    "description": description,
+                    "line_number": line["line_number"],
+                    "description": line["description"],
+                    "quote": line["quote"],
                     "part_normalized": part,
-                    "status": "EVIDENCE_FOUND" if matches else "INSUFFICIENT EVIDENCE",
+                    "status": self.photo_evidence_label(matches),
                     "photos": matches
                 })
         return {"bundle_id": bundle_id, "lines": lines, "reasons": reasons}
 
-    def _estimate_descriptions(self, estimate):
-        if estimate["metadata"].get("format") not in ("csv", "tsv"):
+    def _estimate_lines(self, estimate):
+        if not is_table(estimate):
             return [], "Line items can only be read from CSV or TSV estimates."
-        table = self.get_document(estimate["id"])["pages"][0]["tables"][0]
-        columns = {column.casefold(): column for column in table["columns"]}
-        column = next(
-            (columns[name] for name in ("description", "item", "part") if name in columns), None
-        )
-        if column is None:
-            return [], "No description, item or part column was found."
-        descriptions = [
-            (number, row[column].strip())
-            for number, row in enumerate(table["rows"], 1) if row[column].strip()
-        ]
-        return descriptions, None if descriptions else "The estimate has no line items."
+        lines, _, reason = read_rows(self.get_document(estimate["id"])["pages"][0]["tables"][0])
+        return [line for line in lines if not TAX_ROW.fullmatch(line["description"])], reason
+
+    @staticmethod
+    def photo_evidence_label(photos):
+        if not photos:
+            return labels.INSUFFICIENT_EVIDENCE
+        if any(photo["damage"] == "yes" for photo in photos):
+            return labels.VERIFIED
+        return labels.REQUIRES_HUMAN_REVIEW
+
+    def analyze_bundle(self, bundle_id):
+        links, findings = analyze_bundle(self.get_bundle(bundle_id), self)
+        self.store.save_analysis(bundle_id, links, findings)
+        return {"links": self.store.list_evidence_links(bundle_id), **self.list_findings(bundle_id)}
+
+    def list_findings(self, bundle_id):
+        self.get_bundle(bundle_id)
+        findings = self.store.list_findings(bundle_id)
+        return {
+            "bundle_id": bundle_id,
+            "analyzed_at": findings[0]["created_at"] if findings else None,
+            "findings": findings
+        }
 
     def _bundle_scope(self, bundle_id, conversation_id, document_ids):
         """Return the bundle's conversation and searchable documents (None if no policy is selected)."""
@@ -715,7 +724,7 @@ class CrossLensService:
                 result = {
                     "conversation_id": conversation_id,
                     "answer": retrieval["message"],
-                    "status": "INSUFFICIENT EVIDENCE",
+                    "status": labels.INSUFFICIENT_EVIDENCE,
                     "citations": [],
                     "retrieval": retrieval
                 }
@@ -723,7 +732,7 @@ class CrossLensService:
                 result = {
                     "conversation_id": conversation_id,
                     "answer": "No documents have been attached to this conversation yet. Please attach or upload documents (PDF, CSV, TXT, or images) to begin analysis.",
-                    "status": "NO_DOCUMENTS",
+                    "status": labels.INSUFFICIENT_EVIDENCE,
                     "citations": [],
                     "retrieval": retrieval
                 }
@@ -731,7 +740,7 @@ class CrossLensService:
                 result = {
                     "conversation_id": conversation_id,
                     "answer": "I could not find relevant supporting passages in the attached documents.",
-                    "status": "INSUFFICIENT EVIDENCE",
+                    "status": labels.INSUFFICIENT_EVIDENCE,
                     "citations": [],
                     "retrieval": retrieval
                 }
@@ -807,7 +816,7 @@ class CrossLensService:
             result = {
                 "id": uuid.uuid4().hex,
                 "claim": claim,
-                "status": "INSUFFICIENT EVIDENCE",
+                "status": labels.INSUFFICIENT_EVIDENCE,
                 "reasoning": retrieval.get("message") or (
                     "No relevant source passages were found in the selected documents."
                 ),
@@ -834,7 +843,7 @@ class CrossLensService:
             "Assess only what these passages establish. Return JSON with keys: "
             "status, reasoning, supporting_evidence_ids, contradicting_evidence_ids, "
             "qualifying_evidence_ids, missing_information. Use exactly one status from "
-            f"{sorted(OUTCOMES)}. In 'reasoning', explain clearly WHY the claim is verified, contradicted, or not verified based on the source text. Cite only supplied IDs."
+            f"{sorted(labels.LABELS)}. In 'reasoning', explain clearly WHY the claim is verified, contradicted, or not verified based on the source text. Cite only supplied IDs."
         )
         response = self.llm.generate_json(
             system_prompt,
@@ -866,7 +875,7 @@ class CrossLensService:
                 for evidence_id in direct_support
                 if evidence_id not in existing_ids
             )
-            result["status"] = "VERIFIED"
+            result["status"] = labels.VERIFIED
             result["reasoning"] = (
                 "The complete claim appears as a sentence in the cited source. "
                 "This confirms that the document states it; it does not independently "
@@ -887,14 +896,14 @@ class CrossLensService:
         det_result = DeterministicEngine.evaluate(claim, known_facts, retrieved)
         if det_result and det_result.is_applicable:
             result["deterministic_analysis"] = det_result.to_dict()
-            if det_result.status == "CONTRADICTED":
-                result["status"] = "CONTRADICTED"
+            if det_result.status == labels.CONTRADICTED:
+                result["status"] = labels.CONTRADICTED
                 result["reasoning"] = (
                     "Contradicted by deterministic mathematical evaluation: "
                     + "; ".join(det_result.findings)
                 )
-            elif det_result.status == "VERIFIED" and not result["contradicting_evidence"]:
-                result["status"] = "VERIFIED"
+            elif det_result.status == labels.VERIFIED and not result["contradicting_evidence"]:
+                result["status"] = labels.VERIFIED
                 result["reasoning"] = (
                     "Verified by deterministic mathematical evaluation: "
                     + "; ".join(det_result.findings)
@@ -932,12 +941,12 @@ class CrossLensService:
         citations_by_id = {chunk["id"]: self._citation(chunk) for chunk in retrieved}
         citations = [citations_by_id[item] for item in cited_ids]
         status = response.get("status")
-        if status not in {"ANSWERED", "INSUFFICIENT EVIDENCE"}:
-            status = "INSUFFICIENT EVIDENCE" if not citations else "ANSWERED"
-        if status == "ANSWERED" and not citations:
-            status = "INSUFFICIENT EVIDENCE"
+        if status not in {labels.ANSWERED, labels.INSUFFICIENT_EVIDENCE}:
+            status = labels.INSUFFICIENT_EVIDENCE if not citations else labels.ANSWERED
+        if status == labels.ANSWERED and not citations:
+            status = labels.INSUFFICIENT_EVIDENCE
             answer = "The generated response did not include a verifiable source citation."
-        if status == "INSUFFICIENT EVIDENCE" and citations:
+        if status == labels.INSUFFICIENT_EVIDENCE and citations:
             citations = []
         return {
             "conversation_id": conversation_id,
@@ -951,8 +960,8 @@ class CrossLensService:
         if not isinstance(response, dict):
             raise RuntimeError("The model returned an invalid verification response.")
         status = response.get("status")
-        if status not in OUTCOMES:
-            status = "REQUIRES HUMAN REVIEW"
+        if status not in labels.LABELS:
+            status = labels.REQUIRES_HUMAN_REVIEW
         supporting_ids = self._validated_ids(
             response.get("supporting_evidence_ids"), valid_ids
         )
@@ -962,18 +971,18 @@ class CrossLensService:
         qualifying_ids = self._validated_ids(
             response.get("qualifying_evidence_ids"), valid_ids
         )
-        if status == "VERIFIED" and not supporting_ids:
-            status = "REQUIRES HUMAN REVIEW"
-        if status == "CONTRADICTED" and not contradicting_ids:
-            status = "REQUIRES HUMAN REVIEW"
-        if supporting_ids and contradicting_ids and status in {"VERIFIED", "CONTRADICTED"}:
-            status = "PARTIALLY VERIFIED"
+        if status == labels.VERIFIED and not supporting_ids:
+            status = labels.REQUIRES_HUMAN_REVIEW
+        if status == labels.CONTRADICTED and not contradicting_ids:
+            status = labels.REQUIRES_HUMAN_REVIEW
+        if supporting_ids and contradicting_ids and status in {labels.VERIFIED, labels.CONTRADICTED}:
+            status = labels.PARTIALLY_VERIFIED
 
         citations_by_id = {chunk["id"]: self._citation(chunk) for chunk in retrieved}
         reasoning = response.get("reasoning")
         if not isinstance(reasoning, str) or not reasoning.strip():
             reasoning = "The available source passages do not support a reliable automated conclusion."
-            status = "REQUIRES HUMAN REVIEW"
+            status = labels.REQUIRES_HUMAN_REVIEW
         missing = response.get("missing_information", [])
         if not isinstance(missing, list):
             missing = []
@@ -1176,7 +1185,14 @@ class CrossLensService:
     def get_document_knowledge(self, document_id):
         return self.store.get_document_knowledge(document_id)
 
-    def graph(self, document_ids=None):
+    def graph(self, document_ids=None, bundle_id=None):
+        if bundle_id is not None:
+            if document_ids:
+                raise ValueError("Use either bundle_id or document_id, not both.")
+            documents = self.get_bundle(bundle_id)["documents"].values()
+            document_ids = [document["id"] for group in documents for document in group]
+            if not document_ids:
+                return {"nodes": [], "edges": []}
         return self.store.get_evidence_graph(document_ids=document_ids)
 
     def health(self):

@@ -41,14 +41,10 @@ class CrossLensHandler(BaseHTTPRequestHandler):
         if path == "/api/conversations":
             return self._json(HTTPStatus.OK, {"conversations": self.service.list_conversations()})
         if path == "/api/evidence/graph":
-            try:
-                document_ids = self._query_document_ids(parsed.query)
-                return self._json(
-                    HTTPStatus.OK,
-                    self.service.graph(document_ids=document_ids)
-                )
-            except ValueError as error:
-                return self._error(HTTPStatus.BAD_REQUEST, str(error))
+            return self._respond(lambda: self.service.graph(
+                document_ids=self._query_document_ids(parsed.query),
+                bundle_id=parse_qs(parsed.query).get("bundle_id", [None])[0]
+            ))
         if path == "/api/search":
             query = parse_qs(parsed.query).get("q", [""])[0]
             try:
@@ -84,7 +80,7 @@ class CrossLensHandler(BaseHTTPRequestHandler):
                 lambda: {"bundles": self.service.list_bundles(bundles_match.group(1))}
             )
 
-        bundle_match = re.fullmatch(r"/api/bundles/([^/]+)(/policies|/review|/observations|/evidence-links)?", path)
+        bundle_match = re.fullmatch(r"/api/bundles/([^/]+)(/policies|/review|/observations|/evidence-links|/findings)?", path)
         if bundle_match:
             bundle_id, suffix = bundle_match.groups()
             if suffix == "/review":
@@ -98,6 +94,8 @@ class CrossLensHandler(BaseHTTPRequestHandler):
                         "job": job.to_dict() if job else None
                     }
                 return self._respond(list_observations)
+            if suffix == "/findings":
+                return self._respond(lambda: self.service.list_findings(bundle_id))
             if suffix == "/evidence-links":
                 return self._respond(lambda: self.service.link_evidence(bundle_id))
             if suffix == "/policies":
@@ -188,6 +186,10 @@ class CrossLensHandler(BaseHTTPRequestHandler):
                     bundles_match.group(1), body.get("name"), body.get("claim_number")
                 )}
             return self._respond(create_bundle, HTTPStatus.CREATED)
+
+        analyze_match = re.fullmatch(r"/api/bundles/([^/]+)/analyze", path)
+        if analyze_match:
+            return self._respond(lambda: self.service.analyze_bundle(analyze_match.group(1)))
 
         observe_match = re.fullmatch(r"/api/bundles/([^/]+)/observations", path)
         if observe_match:

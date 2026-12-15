@@ -84,7 +84,7 @@ Cross-conversation information leakage is strictly prevented at the query engine
    - Any explicit `document_ids` passed by the client are validated against the conversation's authorized document set. Any unauthorized document ID results in an immediate `ValueError` and access denial.
 2. **Empty Conversation Guard**:
    Querying a conversation with no attached documents yields an informative status:
-   `status = "NO_DOCUMENTS"` with the guidance:
+   `status = "INSUFFICIENT EVIDENCE"` with the guidance:
    *"No documents have been attached to this conversation yet. Please attach or upload documents (PDF, CSV, TXT, or images) to begin analysis."*
 
 ---

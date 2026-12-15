@@ -19,6 +19,9 @@ const state = {
   isThinking: false
 };
 
+// Same labels as crosslens/labels.py; tests/test_labels.py compares the two.
+const LABELS = ["VERIFIED", "PARTIALLY VERIFIED", "CONTRADICTED", "INSUFFICIENT EVIDENCE", "REQUIRES HUMAN REVIEW"];
+
 const documentRoles = {
   claim_form: "Claim form",
   policy: "Policy",
@@ -553,7 +556,7 @@ function appendMessage(role, text, { citations = [], status = "" } = {}) {
 
   let statusBadge = "";
   if (status && status !== "ANSWERED") {
-    const isWarning = status === "INSUFFICIENT EVIDENCE" || status === "NO_DOCUMENTS";
+    const isWarning = status === "INSUFFICIENT EVIDENCE";
     statusBadge = `<div class="message-status ${isWarning ? "warning" : ""}" style="margin-top: 8px;">${escapeHtml(status)}</div>`;
   }
 
@@ -1257,6 +1260,7 @@ async function loadBundleDetails() {
       api(`/api/conversations/${encodeURIComponent(state.conversationId)}/documents`),
       api(bundlePath(bundleId)),
       loadChecks(bundleId),
+      loadFindings(bundleId),
       loadPhotoResults(bundleId)
     ]);
     if (bundleId !== state.bundleId) return;
@@ -1280,6 +1284,7 @@ async function loadPhotoResults(bundleId) {
   renderBundlePhotos(observations);
   renderEvidenceLinks(links);
   if (finished) {
+    loadFindings(bundleId).catch(error => showToast(error.message, true));
     const failed = observations.photos.filter(photo => photo.errors.length).length;
     showToast(
       failed ? `${failed} of ${observations.photos.length} photos could not be analyzed.` : "Photo analysis finished.",
@@ -1296,6 +1301,53 @@ async function loadPhotoResults(bundleId) {
       }
     }, 2000);
   }
+}
+
+function labelBadge(label) {
+  const name = LABELS.includes(label) ? label : "REQUIRES HUMAN REVIEW";
+  return `<span class="result-outcome ${name.toLowerCase().replaceAll(" ", "-")}">${name}</span>`;
+}
+
+async function loadFindings(bundleId) {
+  const result = await api(bundlePath(bundleId, "/findings"));
+  if (bundleId === state.bundleId) renderFindings(result);
+}
+
+function renderFindings({ findings, analyzed_at: analyzedAt }) {
+  const button = document.getElementById("run-analysis");
+  button.disabled = false;
+  button.textContent = analyzedAt ? "Run again" : "Run analysis";
+  const rows = findings.map(finding => `
+    <tr>
+      <td>${labelBadge(finding.label)}</td>
+      <td>${escapeHtml(finding.summary)}${finding.formula ? `<div class="document-detail">${escapeHtml(finding.formula)}</div>` : ""}</td>
+      <td>${finding.sources.map(source => `
+        <div class="finding-source">
+          <button class="text-button" data-open-drawer="${escapeHtml(source.document_id)}">${source.page ? `Page ${Number(source.page)}` : "Document"}</button>
+          <span>${escapeHtml(source.quote)}</span>
+        </div>
+      `).join("") || "No source"}</td>
+    </tr>
+  `).join("");
+  document.getElementById("bundle-findings").innerHTML = rows ? `
+    <div class="table-container"><table class="rendered-table">
+      <thead><tr><th>Label</th><th>Finding</th><th>Sources</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>
+  ` : emptyMessage("No findings yet", "Run the analysis. Findings are cleared when the bundle changes.");
+}
+
+async function runAnalysis() {
+  const bundleId = state.bundleId;
+  const button = document.getElementById("run-analysis");
+  button.disabled = true;
+  button.textContent = "Analyzing…";
+  try {
+    await api(bundlePath(bundleId, "/analyze"), { method: "POST" });
+  } catch (error) {
+    showToast(`Could not analyze the bundle: ${error.message}`, true);
+  }
+  loadFindings(bundleId).catch(error => showToast(error.message, true));
 }
 
 async function loadChecks(bundleId) {
@@ -1490,7 +1542,6 @@ function photoCard(photo, imageId, rows, error) {
 function renderEvidenceLinks({ lines, reasons }) {
   const notes = reasons.map(reason => `<p class="helper">${escapeHtml(reason)}</p>`).join("");
   const rows = lines.map(line => {
-    const found = line.status === "EVIDENCE_FOUND";
     const photos = line.photos.map(photo => `
       <div class="evidence-photo">
         <a href="/api/documents/${encodeURIComponent(photo.document_id)}/images/${encodeURIComponent(photo.image_id)}" target="_blank" rel="noopener">${escapeHtml(photo.filename)}</a>
@@ -1501,7 +1552,7 @@ function renderEvidenceLinks({ lines, reasons }) {
     return `
       <tr>
         <td>${escapeHtml(line.description)}</td>
-        <td><span class="result-outcome ${found ? "" : "insufficient-evidence"}">${found ? "Evidence found" : "Insufficient evidence"}</span></td>
+        <td>${labelBadge(line.status)}</td>
         <td>${photos || "No photo shows this part."}</td>
       </tr>
     `;
@@ -1691,6 +1742,7 @@ document.addEventListener("DOMContentLoaded", () => {
   // Claim evidence
   document.getElementById("bundle-form").addEventListener("submit", createBundle);
   document.getElementById("analyze-photos").addEventListener("click", analyzePhotos);
+  document.getElementById("run-analysis").addEventListener("click", runAnalysis);
   document.getElementById("delete-bundle").addEventListener("click", deleteBundle);
   document.getElementById("bundle-select").addEventListener("change", event => {
     state.bundleId = event.target.value;
