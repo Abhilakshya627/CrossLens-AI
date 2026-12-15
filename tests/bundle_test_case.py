@@ -6,6 +6,7 @@ import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 import pymupdf
 
@@ -13,6 +14,16 @@ from crosslens.api import CrossLensHandler
 from crosslens.config import Settings
 from crosslens.service import CrossLensService
 from tests.test_api import APIModel
+
+
+def observation(part, visible=True, damage="yes", description=None, limit=None):
+    return {
+        "part": part,
+        "visible": visible,
+        "damage": damage,
+        "damage_description": description,
+        "visibility_limit": limit
+    }
 
 
 class BundleApiTestCase(unittest.TestCase):
@@ -83,6 +94,32 @@ class BundleApiTestCase(unittest.TestCase):
         status, result = self.upload(role, conversation_id, **options)
         self.assertEqual(status, 201, result)
         return result["document"]["id"]
+
+    def add_file(self, bundle_id, role, filename, content):
+        document = self.service.ingest_document(
+            filename, content, conversation_id=self.conversation_id, role=role
+        )
+        self.attach(bundle_id, document["id"])
+        return document["id"]
+
+    def add_photo(self, bundle_id, filename="photo.png"):
+        image = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 20, 20))
+        image.clear_with(120)
+        return self.add_file(bundle_id, "photo", filename, image.tobytes("png"))
+
+    def observe(self, bundle_id, *replies):
+        """Run the photo analysis with fixed model replies, one per photo."""
+        outcomes = [
+            reply if isinstance(reply, Exception) else {
+                "model": "fake-vision",
+                "analysis": reply if isinstance(reply, str) else json.dumps(reply)
+            }
+            for reply in replies
+        ]
+        with patch.object(
+            self.service.llm, "analyze_image", create=True, side_effect=outcomes
+        ) as self.vision:
+            return self.send("POST", f"/api/bundles/{bundle_id}/observations")
 
     def add_bundle(self, name="Water damage", conversation_id=None):
         status, result = self.send(

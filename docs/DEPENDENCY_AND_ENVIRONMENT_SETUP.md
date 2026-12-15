@@ -50,6 +50,66 @@ stored embedding, returned a Qwen answer with a source-page citation, and
 verified a verbatim sentence. This is a smoke test, not a model-quality
 benchmark.
 
+## Vision model check (2026-12-15)
+
+- Model: `qwen3.5:4b` (ID `7f3251fa6878`, 4.0 GB), the default `OLLAMA_VISION_MODEL`
+- Ollama: 0.40.22 on macOS
+- `ollama show qwen3.5:4b`:
+
+```text
+  Model
+    architecture        qwen3_5
+    parameters          4.5B
+    context length      262144
+    embedding length    2560
+    quantization        nvfp4
+    requires            0.19.0
+    renderer            qwen3.5
+    parser              qwen3.5
+    template source     renderer_parser
+
+  Capabilities
+    completion
+    vision
+    thinking
+        levels     false, true
+        default    true
+    tools
+
+  Parameters
+    min_p               0
+    presence_penalty    1.5
+    repeat_penalty      1
+    temperature         1
+    top_k               20
+    top_p               0.95
+
+  License
+    Apache License
+    Version 2.0, January 2004
+    ...
+```
+
+**Manual check, not part of the unit tests.** One real photo was run through
+`POST /api/bundles/{id}/observations` with prompt `photo-observations-v1`. It took
+37 seconds and stored five observations:
+
+| Part | Visible | Damage | Model's description |
+|---|---|---|---|
+| front bumper | yes | yes | cracked and detached from the front of the car |
+| headlight assembly | yes | no | |
+| front grille | yes | yes | missing and exposed internal components |
+| hood | yes | no | |
+| front wheel | yes | unclear | possible minor damage but not clearly visible |
+
+Compared by eye, the bumper and grille results are right. The hood is
+questionable: the photo shows a gap along its edge that the model did not report.
+This is one photo, not a measure of accuracy.
+
+Photo: "Broken car front bumper" by Santeri Viinamäki, CC BY-SA 4.0,
+<https://commons.wikimedia.org/wiki/File:Broken_car_front_bumper.jpg>. It is not
+stored in this repository.
+
 ## Optional developer and deployment tools
 
 | Tool | Purpose | Status observed | Required now? |

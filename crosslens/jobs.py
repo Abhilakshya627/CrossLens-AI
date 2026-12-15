@@ -35,6 +35,7 @@ class Job:
     step: str = "Queued"
     result: Optional[Dict[str, Any]] = None
     error: Optional[str] = None
+    subject_id: Optional[str] = None  # what the job works on, e.g. a bundle id
     created_at: str = field(default_factory=utc_now_iso)
     updated_at: str = field(default_factory=utc_now_iso)
 
@@ -55,10 +56,10 @@ class JobManager:
             thread_name_prefix="CrossLensWorker"
         )
 
-    def create_job(self, job_type: str, step: str = "Queued") -> Job:
+    def create_job(self, job_type: str, step: str = "Queued", subject_id: Optional[str] = None) -> Job:
         job_id = uuid.uuid4().hex
         now = utc_now_iso()
-        job = Job(id=job_id, job_type=job_type, step=step, created_at=now, updated_at=now)
+        job = Job(id=job_id, job_type=job_type, step=step, subject_id=subject_id, created_at=now, updated_at=now)
         with self._lock:
             self._jobs[job_id] = job
         return job
@@ -66,6 +67,14 @@ class JobManager:
     def get_job(self, job_id: str) -> Optional[Job]:
         with self._lock:
             return self._jobs.get(job_id)
+
+    def find_active(self, job_type: str, subject_id: str) -> Optional[Job]:
+        with self._lock:
+            return next((
+                job for job in self._jobs.values()
+                if job.job_type == job_type and job.subject_id == subject_id
+                and job.status in ("pending", "processing")
+            ), None)
 
     def list_jobs(self, limit: int = 50) -> List[Job]:
         with self._lock:
@@ -109,13 +118,14 @@ class JobManager:
         job_type: str,
         target_fn: Callable[..., Any],
         *args: Any,
+        subject_id: Optional[str] = None,
         **kwargs: Any
     ) -> Job:
         """
         Creates a job and submits target_fn for execution in the thread pool.
         target_fn receives a `progress_callback(percent, step_name)` as its first argument.
         """
-        job = self.create_job(job_type)
+        job = self.create_job(job_type, subject_id=subject_id)
 
         def worker_task():
             def progress_callback(percent: int, step_name: str):

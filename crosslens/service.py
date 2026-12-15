@@ -20,6 +20,7 @@ from processing.multi_format import (
 from .config import Settings
 from .deterministic_engine import DeterministicEngine
 from .mandatory_checks import run_checks
+from .observations import PROMPT, PROMPT_VERSION, normalize_part, validate_observations
 from .privacy import ConversationDeletionService
 from .storage import Store
 
@@ -356,6 +357,14 @@ class CrossLensService:
         self.store.attach_document(bundle_id, document_id)
         return self.get_bundle(bundle_id)
 
+    def detach_document(self, bundle_id, document_id):
+        self.get_bundle(bundle_id)
+        document = self.store.get_document(document_id)
+        if document is None or document["bundle_id"] != bundle_id:
+            raise KeyError("The document is not in this bundle.")
+        self.store.detach_document(bundle_id, document_id)
+        return self.get_bundle(bundle_id)
+
     def select_policy(self, bundle_id, changes):
         bundle = self.get_bundle(bundle_id)
         if set(changes) != {"selected_policy_document_id"}:
@@ -388,6 +397,125 @@ class CrossLensService:
     def review_bundle(self, bundle_id):
         bundle = self.get_bundle(bundle_id)
         return {"bundle_id": bundle_id, "checks": run_checks(bundle, self.store)}
+
+    def bundle_images(self, bundle_id):
+        """List (photo document, image id) pairs; the id is None if the document has no image."""
+        photos = self.get_bundle(bundle_id)["documents"]["photo"]
+        if not photos:
+            raise ValueError("The bundle has no photos.")
+        pairs = []
+        for photo in photos:
+            pages = self.get_document(photo["id"])["pages"]
+            images = [image["image_id"] for page in pages for image in page["images"]]
+            pairs.extend((photo, image_id) for image_id in images or [None])
+        return pairs
+
+    def observe_photos(self, bundle_id, progress_callback=None):
+        pairs = self.bundle_images(bundle_id)
+        results = []
+        for index, (photo, image_id) in enumerate(pairs):
+            if progress_callback:
+                progress_callback(
+                    100 * index // len(pairs),
+                    f"Analyzing {photo['filename']} ({index + 1} of {len(pairs)})"
+                )
+            count, error = 0, None
+            try:
+                if image_id is None:
+                    raise ValueError("The document contains no image.")
+                count = self._observe_image(bundle_id, photo["id"], image_id)
+            except (ValueError, RuntimeError, FileNotFoundError) as exc:
+                LOGGER.warning("Photo %s could not be observed: %s", photo["id"], exc)
+                error = str(exc)
+                self.store.save_photo_error(bundle_id, photo["id"], image_id or "IMG_1_1", error)
+            results.append({
+                "document_id": photo["id"],
+                "filename": photo["filename"],
+                "image_id": image_id,
+                "observations": count,
+                "error": error
+            })
+        return {"bundle_id": bundle_id, "photos": results}
+
+    def _observe_image(self, bundle_id, document_id, image_id):
+        result = self.analyze_image(document_id, image_id, prompt=PROMPT)
+        observations = validate_observations(result["analysis"])
+        self.store.replace_observations(
+            bundle_id, document_id, image_id, observations,
+            model_name=result["model"],
+            prompt_version=PROMPT_VERSION,
+            raw_response=result["analysis"]
+        )
+        return len(observations)
+
+    def list_observations(self, bundle_id):
+        photos = self.get_bundle(bundle_id)["documents"]["photo"]
+        rows = self.store.list_observations(bundle_id)
+        errors = self.store.list_photo_errors(bundle_id)
+        return {
+            "bundle_id": bundle_id,
+            "photos": [
+                {
+                    "document_id": photo["id"],
+                    "filename": photo["filename"],
+                    "observations": [row for row in rows if row["document_id"] == photo["id"]],
+                    "errors": [
+                        {key: row[key] for key in ("image_id", "error", "created_at")}
+                        for row in errors if row["document_id"] == photo["id"]
+                    ]
+                }
+                for photo in photos
+            ]
+        }
+
+    def link_evidence(self, bundle_id):
+        """Match each estimate line to the photos in which that part is visible."""
+        estimates = self.get_bundle(bundle_id)["documents"]["estimate"]
+        photos = self.list_observations(bundle_id)["photos"]
+        lines = []
+        reasons = [] if estimates else ["The bundle has no estimate."]
+        for estimate in estimates:
+            descriptions, reason = self._estimate_descriptions(estimate)
+            if reason:
+                reasons.append(f"{estimate['filename']}: {reason}")
+            for line_number, description in descriptions:
+                part = normalize_part(description)
+                matches = [
+                    {
+                        "document_id": photo["document_id"],
+                        "filename": photo["filename"],
+                        **{key: row[key] for key in (
+                            "image_id", "part_raw", "damage", "damage_description", "visibility_limit"
+                        )}
+                    }
+                    for photo in photos for row in photo["observations"]
+                    if row["visible"] and row["part_normalized"] == part
+                ]
+                lines.append({
+                    "estimate_document_id": estimate["id"],
+                    "line_number": line_number,
+                    "description": description,
+                    "part_normalized": part,
+                    "status": "EVIDENCE_FOUND" if matches else "INSUFFICIENT EVIDENCE",
+                    "photos": matches
+                })
+        return {"bundle_id": bundle_id, "lines": lines, "reasons": reasons}
+
+    def _estimate_descriptions(self, estimate):
+        if estimate["metadata"].get("format") not in ("csv", "tsv"):
+            return [], "Line items can only be read from CSV or TSV estimates."
+        table = self.get_document(estimate["id"])["pages"][0]["tables"][0]
+        columns = {column.casefold(): column for column in table["columns"]}
+        column = next(
+            (columns[name] for name in ("description", "item", "part") if name in columns), None
+        )
+        if column is None:
+            return [], "No description, item or part column was found."
+        descriptions = [
+            (number, row[column].strip())
+            for number, row in enumerate(table["rows"], 1) if row[column].strip()
+        ]
+        return descriptions, None if descriptions else "The estimate has no line items."
 
     def _bundle_scope(self, bundle_id, conversation_id, document_ids):
         """Return the bundle's conversation and searchable documents (None if no policy is selected)."""
@@ -443,6 +571,9 @@ class CrossLensService:
                 if not file.is_file():
                     continue
                 if file.name == image_id or file.stem == image_id:
+                    return file
+                # A photo uploaded on its own is stored under its document id.
+                if image_id.upper() == "IMG_1_1" and file.stem == document_id:
                     return file
                 m = re.match(r"IMG_(\d+)_(\d+)", image_id, re.IGNORECASE)
                 if m:

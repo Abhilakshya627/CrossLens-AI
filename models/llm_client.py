@@ -189,6 +189,8 @@ class OllamaClient:
                 "temperature": 0.2
             }
         }
+        if self.think is not None and target_model.casefold().startswith("qwen3"):
+            payload["think"] = self.think
 
         try:
             response = requests.post(

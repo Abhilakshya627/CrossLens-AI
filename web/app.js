@@ -10,6 +10,10 @@ const state = {
   activeDrawerTab: "content",
   currentDocRecord: null,
   currentDrawerDoc: null,
+  bundleId: null,
+  chatBundleId: null,
+  photoJob: null,
+  photoTimer: null,
   toastTimer: null,
   isIngesting: false,
   isThinking: false
@@ -27,6 +31,7 @@ const viewTitles = {
   consult: "Consultation",
   library: "Documents",
   verify: "Verify a claim",
+  bundles: "Claim evidence",
   evidence: "Evidence explorer",
   overview: "Overview",
   document: "Document"
@@ -102,6 +107,8 @@ function switchView(viewName) {
   if (viewName === "library") refreshDocuments();
   if (viewName === "overview") refreshDocuments();
   if (viewName === "verify") loadVerifications();
+  if (viewName === "bundles") loadBundles();
+  if (viewName === "consult") loadChatBundles();
   if (viewName === "evidence") loadEvidenceGraph();
 }
 
@@ -176,6 +183,7 @@ function startNewConversation() {
   state.activeConversationDocs = [];
   document.getElementById("active-conv-title").textContent = "New Consultation";
   renderAttachedDocsStrip();
+  loadChatBundles();
 
   const area = document.getElementById("chat-messages");
   area.innerHTML = `
@@ -207,6 +215,7 @@ function startNewConversation() {
 
 async function switchConversation(conversationId) {
   state.conversationId = conversationId;
+  loadChatBundles();
   const area = document.getElementById("chat-messages");
   area.innerHTML = '<div class="loading">Loading consultation history…</div>';
 
@@ -409,6 +418,7 @@ async function uploadFiles(files) {
 
   loadConversations();
   refreshDocuments();
+  if (state.currentView === "bundles") loadBundles();
 }
 
 // Drag & Drop Setup
@@ -609,7 +619,8 @@ async function submitChat(event) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         query,
-        conversation_id: state.conversationId
+        conversation_id: state.conversationId,
+        bundle_id: state.chatBundleId
       })
     });
 
@@ -864,6 +875,7 @@ async function changeDocumentRole(select) {
   }
   renderDocumentLists();
   renderAttachedDocsStrip();
+  if (state.currentView === "bundles") loadBundleDetails();
 }
 
 function documentRow(document, compact = false) {
@@ -1167,6 +1179,393 @@ async function checkHealth() {
 }
 
 // =========================================================================
+// CLAIM EVIDENCE
+// =========================================================================
+const damageLabels = {
+  yes: "Damaged",
+  no: "No damage seen",
+  unclear: "Unclear",
+  not_assessed: "Not assessed"
+};
+
+function postJson(path, body, method = "POST") {
+  return api(path, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  });
+}
+
+function patchJson(path, body) {
+  return postJson(path, body, "PATCH");
+}
+
+function bundlePath(bundleId, suffix = "") {
+  return `/api/bundles/${encodeURIComponent(bundleId)}${suffix}`;
+}
+
+function damagePill(damage) {
+  return `<span class="damage-pill ${escapeHtml(damage)}">${escapeHtml(damageLabels[damage] || damage)}</span>`;
+}
+
+function showBundleMessage(title, text) {
+  const empty = document.getElementById("bundle-empty");
+  empty.hidden = !title;
+  empty.innerHTML = title ? emptyMessage(title, text) : "";
+  document.getElementById("bundle-content").hidden = Boolean(title);
+}
+
+async function loadBundles() {
+  const conversationSelect = document.getElementById("bundle-conversation");
+  const bundleSelect = document.getElementById("bundle-select");
+  const conversationId = state.conversationId;
+  try {
+    const { conversations } = await api("/api/conversations");
+    conversationSelect.innerHTML = '<option value="" disabled>Choose a consultation</option>' + conversations.map(item =>
+      `<option value="${escapeHtml(item.id)}">${escapeHtml(item.title || "Consultation")}</option>`
+    ).join("");
+    conversationSelect.value = conversationId || "";
+
+    const { bundles } = conversationId
+      ? await api(`/api/conversations/${encodeURIComponent(conversationId)}/bundles`)
+      : { bundles: [] };
+    if (conversationId !== state.conversationId) return;
+    if (!bundles.some(item => item.id === state.bundleId)) state.bundleId = bundles[0]?.id || null;
+    bundleSelect.innerHTML = bundles.map(item => {
+      const label = item.claim_number ? `${item.name} (${item.claim_number})` : item.name;
+      return `<option value="${escapeHtml(item.id)}">${escapeHtml(label)}</option>`;
+    }).join("") || '<option value="">No bundles yet</option>';
+    bundleSelect.value = state.bundleId || "";
+    bundleSelect.disabled = !bundles.length;
+    document.getElementById("delete-bundle").hidden = !bundles.length;
+    document.querySelector("#bundle-form button").disabled = !conversationId;
+    await loadBundleDetails();
+  } catch (error) {
+    showBundleMessage("Could not load bundles", error.message);
+  }
+}
+
+async function loadBundleDetails() {
+  const bundleId = state.bundleId;
+  if (!bundleId) {
+    if (state.conversationId) showBundleMessage("No bundle yet", "Name a bundle above to start linking claim photos to an estimate.");
+    else showBundleMessage("No consultation selected", "Choose a consultation above, or attach a document to start one.");
+    return;
+  }
+  try {
+    const [conversation, { bundle }] = await Promise.all([
+      api(`/api/conversations/${encodeURIComponent(state.conversationId)}/documents`),
+      api(bundlePath(bundleId)),
+      loadChecks(bundleId),
+      loadPhotoResults(bundleId)
+    ]);
+    if (bundleId !== state.bundleId) return;
+    renderBundleDocuments(conversation.documents, bundleId);
+    renderPolicies(bundle);
+    showBundleMessage("");
+  } catch (error) {
+    if (bundleId === state.bundleId) showBundleMessage("Could not load this bundle", error.message);
+  }
+}
+
+async function loadPhotoResults(bundleId) {
+  const [observations, links] = await Promise.all([
+    api(bundlePath(bundleId, "/observations")),
+    api(bundlePath(bundleId, "/evidence-links"))
+  ]);
+  if (bundleId !== state.bundleId) return;
+
+  const finished = state.photoJob?.subject_id === bundleId && !observations.job;
+  state.photoJob = observations.job;
+  renderBundlePhotos(observations);
+  renderEvidenceLinks(links);
+  if (finished) {
+    const failed = observations.photos.filter(photo => photo.errors.length).length;
+    showToast(
+      failed ? `${failed} of ${observations.photos.length} photos could not be analyzed.` : "Photo analysis finished.",
+      failed > 0
+    );
+  }
+
+  // Keep checking while the analysis runs; reopening the page picks it up again.
+  clearTimeout(state.photoTimer);
+  if (observations.job) {
+    state.photoTimer = setTimeout(() => {
+      if (state.currentView === "bundles" && state.bundleId === bundleId) {
+        loadPhotoResults(bundleId).catch(error => showToast(error.message, true));
+      }
+    }, 2000);
+  }
+}
+
+async function loadChecks(bundleId) {
+  const { checks } = await api(bundlePath(bundleId, "/review"));
+  if (bundleId !== state.bundleId) return;
+  document.getElementById("bundle-checks").innerHTML = `
+    <div class="table-container"><table class="rendered-table">
+      <thead><tr><th>Check</th><th>Status</th><th>Reason</th></tr></thead>
+      <tbody>${checks.map(check => `
+        <tr>
+          <td><strong>${escapeHtml(check.id)}</strong> ${escapeHtml(check.description)}</td>
+          <td><span class="check-pill ${escapeHtml(check.status)}">${escapeHtml(check.status)}</span></td>
+          <td>${escapeHtml(check.reason)}</td>
+        </tr>
+      `).join("")}</tbody>
+    </table></div>
+  `;
+}
+
+function renderPolicies(bundle) {
+  const { policy: policies, amendment: amendments } = bundle.documents;
+  const selected = bundle.selected_policy_document_id;
+  const parentSelect = doc => `
+    <label>Amends
+      <select name="parent_policy_document_id" class="role-select">
+        <option value="">Choose a policy</option>
+        ${policies.map(item => `
+          <option value="${escapeHtml(item.id)}" ${doc.parent_policy_document_id === item.id ? "selected" : ""}>
+            ${escapeHtml(item.filename)}${item.policy_version ? ` (${escapeHtml(item.policy_version)})` : ""}
+          </option>
+        `).join("")}
+      </select>
+    </label>
+  `;
+  const row = doc => {
+    let action = "";
+    if (doc.role === "policy") {
+      action = doc.id === selected
+        ? '<span class="status-pill ready">Selected</span>'
+        : `<button type="button" class="button button-secondary button-small" data-select-policy="${escapeHtml(doc.id)}">Use this version</button>`;
+    }
+    return `
+      <form class="policy-row" data-policy-document="${escapeHtml(doc.id)}">
+        <div class="policy-title">
+          <span class="document-name" title="${escapeHtml(doc.filename)}">${escapeHtml(doc.filename)}</span>
+          <span class="chip-role">${documentRoles[doc.role]}</span>
+          ${action}
+        </div>
+        <div class="policy-fields">
+          <label>Version <input name="policy_version" class="role-select" maxlength="40" value="${escapeHtml(doc.policy_version)}"></label>
+          <label>From <input name="effective_from" type="date" class="role-select" value="${escapeHtml(doc.effective_from)}"></label>
+          <label>To <input name="effective_to" type="date" class="role-select" value="${escapeHtml(doc.effective_to)}"></label>
+          ${doc.role === "amendment" ? parentSelect(doc) : ""}
+          <button type="submit" class="text-button">Save</button>
+        </div>
+      </form>
+    `;
+  };
+  const orphan = amendments.some(doc => !doc.parent_policy_document_id)
+    ? '<p class="helper">An amendment is left out of bundle chat until you choose the policy it amends.</p>' : "";
+  document.getElementById("bundle-policies").innerHTML = policies.length || amendments.length
+    ? [...policies, ...amendments].map(row).join("") + orphan
+    : emptyMessage("No policy in this bundle", "Set a document's role to Policy and add it to the bundle.");
+}
+
+async function savePolicyDetails(event) {
+  event.preventDefault();
+  const form = event.target;
+  const details = Object.fromEntries(
+    [...new FormData(form)].map(([name, value]) => [name, value.trim() || null])
+  );
+  try {
+    await patchJson(`/api/documents/${encodeURIComponent(form.dataset.policyDocument)}`, details);
+    showToast("Policy details saved.");
+    loadBundleDetails();
+    loadChatBundles();
+  } catch (error) {
+    showToast(`Could not save: ${error.message}`, true);
+  }
+}
+
+async function selectPolicy(button) {
+  button.disabled = true;
+  try {
+    await patchJson(bundlePath(state.bundleId), { selected_policy_document_id: button.dataset.selectPolicy });
+    showToast("Policy version selected.");
+  } catch (error) {
+    showToast(error.message, true);
+  }
+  loadBundleDetails();
+  loadChatBundles();
+}
+
+async function detachFromBundle(button) {
+  if (!window.confirm("Remove this document from the bundle? Its photo results here are deleted, but the document is kept.")) return;
+  button.disabled = true;
+  try {
+    await api(bundlePath(state.bundleId, `/documents/${encodeURIComponent(button.dataset.detachDocument)}`), { method: "DELETE" });
+  } catch (error) {
+    showToast(error.message, true);
+  }
+  loadBundleDetails();
+  loadChatBundles();
+}
+
+async function loadChatBundles() {
+  const conversationId = state.conversationId;
+  const { bundles } = conversationId
+    ? await api(`/api/conversations/${encodeURIComponent(conversationId)}/bundles`).catch(() => ({ bundles: [] }))
+    : { bundles: [] };
+  if (conversationId !== state.conversationId) return;
+  if (!bundles.some(item => item.id === state.chatBundleId)) state.chatBundleId = null;
+  const select = document.getElementById("chat-bundle");
+  select.innerHTML = '<option value="">All documents in this consultation</option>' + bundles.map(item => {
+    const policy = item.documents.policy.find(doc => doc.id === item.selected_policy_document_id);
+    const scope = policy ? `policy ${policy.policy_version || policy.filename}` : "no policy selected";
+    return `<option value="${escapeHtml(item.id)}">Bundle: ${escapeHtml(item.name)} (${escapeHtml(scope)})</option>`;
+  }).join("");
+  select.value = state.chatBundleId || "";
+  document.getElementById("chat-scope").hidden = !bundles.length;
+}
+
+function renderBundleDocuments(documents, bundleId) {
+  document.getElementById("bundle-documents").innerHTML = documents.map(doc => {
+    const icon = getFileIcon(doc.filename);
+    let action = `<button class="button button-secondary button-small" data-attach-document="${escapeHtml(doc.id)}">Add to bundle</button>`;
+    if (doc.bundle_id === bundleId) action = `<span class="status-pill ready">In bundle</span><button class="text-button" data-detach-document="${escapeHtml(doc.id)}">Remove</button>`;
+    else if (doc.bundle_id) action = '<span class="document-detail">In another bundle</span>';
+    return `
+      <article class="document-row">
+        <div class="file-icon ${icon.cls}">${icon.text}</div>
+        <div class="document-name" title="${escapeHtml(doc.filename)}">${escapeHtml(doc.filename)}</div>
+        <div class="document-actions">${roleSelect(doc)}${action}</div>
+      </article>
+    `;
+  }).join("") || emptyMessage("No documents", "Attach photos and a CSV or TSV estimate to this consultation.");
+}
+
+function renderBundlePhotos({ photos, job }) {
+  const button = document.getElementById("analyze-photos");
+  const seen = photos.some(photo => photo.observations.length);
+  button.disabled = Boolean(job) || !photos.length;
+  button.textContent = job ? "Analyzing…" : seen ? "Analyze again" : "Analyze photos";
+
+  const progress = job ? `
+    <div class="photo-progress" role="status">
+      <span>${escapeHtml(job.step)}</span>
+      <progress max="100" value="${Number(job.progress) || 0}"></progress>
+    </div>
+  ` : "";
+  const cards = photos.flatMap(photo => {
+    const imageIds = [...new Set([...photo.observations, ...photo.errors].map(item => item.image_id))];
+    return (imageIds.length ? imageIds : ["IMG_1_1"]).map(imageId => photoCard(
+      photo,
+      imageId,
+      photo.observations.filter(row => row.image_id === imageId),
+      photo.errors.find(item => item.image_id === imageId)
+    ));
+  }).join("");
+  document.getElementById("bundle-photos").innerHTML = progress + (cards
+    || emptyMessage("No photos in this bundle", "Set a document's role to Photo and add it to the bundle."));
+}
+
+function photoCard(photo, imageId, rows, error) {
+  const url = `/api/documents/${encodeURIComponent(photo.document_id)}/images/${encodeURIComponent(imageId)}`;
+  const parts = rows.map(row => `
+    <tr>
+      <td>${escapeHtml(row.part_raw || "No part named")}</td>
+      <td>${row.visible ? "Yes" : "No"}</td>
+      <td>${damagePill(row.damage)}</td>
+      <td>${escapeHtml([row.damage_description, row.visibility_limit].filter(Boolean).join(" · "))}</td>
+    </tr>
+  `).join("");
+  return `
+    <article class="observation-card">
+      <a href="${url}" target="_blank" rel="noopener"><img src="${url}" alt="${escapeHtml(photo.filename)}" loading="lazy"></a>
+      <div>
+        <div class="document-name">${escapeHtml(photo.filename)}</div>
+        ${error ? `<p class="observation-error">Analysis failed: ${escapeHtml(error.error)}${rows.length ? " Earlier results are shown below." : ""}</p>` : ""}
+        ${parts ? `
+          <div class="table-container"><table class="rendered-table">
+            <thead><tr><th>Part</th><th>Visible</th><th>Damage</th><th>Notes</th></tr></thead>
+            <tbody>${parts}</tbody>
+          </table></div>
+          <div class="document-detail">${escapeHtml(rows[0].model_name)} · ${new Date(rows[0].created_at).toLocaleString()}</div>
+        ` : error ? "" : '<p class="helper">Not analyzed yet.</p>'}
+      </div>
+    </article>
+  `;
+}
+
+function renderEvidenceLinks({ lines, reasons }) {
+  const notes = reasons.map(reason => `<p class="helper">${escapeHtml(reason)}</p>`).join("");
+  const rows = lines.map(line => {
+    const found = line.status === "EVIDENCE_FOUND";
+    const photos = line.photos.map(photo => `
+      <div class="evidence-photo">
+        <a href="/api/documents/${encodeURIComponent(photo.document_id)}/images/${encodeURIComponent(photo.image_id)}" target="_blank" rel="noopener">${escapeHtml(photo.filename)}</a>
+        ${damagePill(photo.damage)}
+        <span>${escapeHtml([photo.damage_description, photo.visibility_limit].filter(Boolean).join(" · "))}</span>
+      </div>
+    `).join("");
+    return `
+      <tr>
+        <td>${escapeHtml(line.description)}</td>
+        <td><span class="result-outcome ${found ? "" : "insufficient-evidence"}">${found ? "Evidence found" : "Insufficient evidence"}</span></td>
+        <td>${photos || "No photo shows this part."}</td>
+      </tr>
+    `;
+  }).join("");
+  document.getElementById("bundle-links").innerHTML = notes + (rows ? `
+    <div class="table-container"><table class="rendered-table">
+      <thead><tr><th>Estimate line</th><th>Status</th><th>Photos</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>
+  ` : "");
+}
+
+async function createBundle(event) {
+  event.preventDefault();
+  const name = document.getElementById("bundle-name");
+  const claimNumber = document.getElementById("bundle-claim-number");
+  try {
+    const { bundle } = await postJson(
+      `/api/conversations/${encodeURIComponent(state.conversationId)}/bundles`,
+      { name: name.value, claim_number: claimNumber.value.trim() || null }
+    );
+    event.target.reset();
+    state.bundleId = bundle.id;
+    showToast(`Created ${bundle.name}.`);
+    loadBundles();
+  } catch (error) {
+    showToast(`Could not create bundle: ${error.message}`, true);
+  }
+}
+
+async function deleteBundle() {
+  if (!window.confirm("Delete this bundle and its photo results? Its documents are kept.")) return;
+  try {
+    await api(bundlePath(state.bundleId), { method: "DELETE" });
+    showToast("Bundle deleted.");
+    loadBundles();
+  } catch (error) {
+    showToast(error.message, true);
+  }
+}
+
+async function attachToBundle(button) {
+  button.disabled = true;
+  try {
+    await postJson(bundlePath(state.bundleId, "/documents"), { document_id: button.dataset.attachDocument });
+  } catch (error) {
+    showToast(error.message, true);
+  }
+  loadBundleDetails();
+}
+
+async function analyzePhotos() {
+  const bundleId = state.bundleId;
+  document.getElementById("analyze-photos").disabled = true;
+  try {
+    const { job } = await api(bundlePath(bundleId, "/observations?async=true"), { method: "POST" });
+    state.photoJob = job;
+  } catch (error) {
+    showToast(`Could not analyze photos: ${error.message}`, true);
+  }
+  loadPhotoResults(bundleId).catch(error => showToast(error.message, true));
+}
+
+// =========================================================================
 // GLOBAL EVENT LISTENERS & INITIALIZATION
 // =========================================================================
 document.addEventListener("DOMContentLoaded", () => {
@@ -1287,6 +1686,36 @@ document.addEventListener("DOMContentLoaded", () => {
   document.addEventListener("change", event => {
     const select = event.target.closest("[data-role-document]");
     if (select) changeDocumentRole(select);
+  });
+
+  // Claim evidence
+  document.getElementById("bundle-form").addEventListener("submit", createBundle);
+  document.getElementById("analyze-photos").addEventListener("click", analyzePhotos);
+  document.getElementById("delete-bundle").addEventListener("click", deleteBundle);
+  document.getElementById("bundle-select").addEventListener("change", event => {
+    state.bundleId = event.target.value;
+    loadBundleDetails();
+  });
+  document.getElementById("bundle-conversation").addEventListener("change", async event => {
+    await switchConversation(event.target.value);
+    loadBundles();
+  });
+  document.getElementById("bundle-documents").addEventListener("click", event => {
+    const button = event.target.closest("[data-attach-document]");
+    if (button) attachToBundle(button);
+    const remove = event.target.closest("[data-detach-document]");
+    if (remove) detachFromBundle(remove);
+  });
+  document.getElementById("bundle-policies").addEventListener("submit", savePolicyDetails);
+  document.getElementById("bundle-policies").addEventListener("click", event => {
+    const button = event.target.closest("[data-select-policy]");
+    if (button) selectPolicy(button);
+  });
+  document.getElementById("refresh-checks").addEventListener("click", () => {
+    loadChecks(state.bundleId).catch(error => showToast(error.message, true));
+  });
+  document.getElementById("chat-bundle").addEventListener("change", event => {
+    state.chatBundleId = event.target.value || null;
   });
 
   // Delegated Clicks

@@ -19,6 +19,7 @@
         <button class="nav-link active" data-view="consult"><span>✳</span> Consultation</button>
         <button class="nav-link" data-view="library"><span>▤</span> Documents</button>
         <button class="nav-link" data-view="verify"><span>⌕</span> Verify a claim</button>
+        <button class="nav-link" data-view="bundles"><span>▣</span> Claim evidence</button>
         <button class="nav-link" data-view="evidence"><span>⌘</span> Evidence explorer</button>
         <button class="nav-link" data-view="overview"><span>◫</span> Overview</button>
       </nav>
@@ -118,6 +119,9 @@
                   <textarea id="chat-query" class="composer-input" rows="1" maxlength="4000" placeholder="Ask a question or investigate a claim across your attached documents…" required></textarea>
                   <button id="chat-send-btn" class="composer-send-btn" type="submit" title="Send message">↑</button>
                 </div>
+                <label class="chat-scope" id="chat-scope" hidden>Search in
+                  <select id="chat-bundle" class="role-select"></select>
+                </label>
                 <div class="composer-helper">
                   <span>CrossLens AI consults only documents attached to this conversation. Zero cross-conversation leakage.</span>
                   <span>Press Shift + Enter for new line</span>
@@ -168,6 +172,52 @@
             <p class="helper">Select specific documents to investigate, or leave all unchecked to compare across current sources.</p>
             <div id="verify-sources" class="source-options"><div class="loading">Loading documents…</div></div>
           </aside>
+        </div>
+      </section>
+
+      <!-- CLAIM EVIDENCE: bundle documents, photo observations and estimate links -->
+      <section class="view" id="view-bundles">
+        <div class="page-heading compact">
+          <div><p class="eyebrow">CLAIM BUNDLE</p><h1>Claim evidence</h1><p class="subtitle">Analyze claim photos and see which estimate lines they support.</p></div>
+        </div>
+        <section class="panel bundle-bar">
+          <label>Consultation <select id="bundle-conversation" class="role-select"></select></label>
+          <label>Bundle <select id="bundle-select" class="role-select"></select></label>
+          <button class="text-button" id="delete-bundle" hidden>Delete bundle</button>
+          <form id="bundle-form" class="bundle-form">
+            <input id="bundle-name" class="conv-search-input" placeholder="New bundle name" aria-label="New bundle name" maxlength="120" required>
+            <input id="bundle-claim-number" class="conv-search-input" placeholder="Claim number (optional)" aria-label="Claim number" maxlength="60">
+            <button class="button button-secondary button-small" type="submit">Create bundle</button>
+          </form>
+        </section>
+        <div id="bundle-empty" class="panel"></div>
+        <div id="bundle-content" hidden>
+          <section class="panel">
+            <div class="panel-heading"><div><h2>Documents</h2><p class="helper">Set each document's role and add it to the bundle. Use Attach Document above to upload more.</p></div></div>
+            <div id="bundle-documents" class="document-list"></div>
+          </section>
+          <section class="panel">
+            <div class="panel-heading"><div><h2>Policy version</h2><p class="helper">Choose the version that applies to this claim. Checks and bundle chat use it and its amendments.</p></div></div>
+            <div id="bundle-policies"></div>
+          </section>
+          <section class="panel">
+            <div class="panel-heading">
+              <div><h2>Mandatory checks</h2><p class="helper">"Skipped" means something needed for the check is missing. The reason says what.</p></div>
+              <button class="text-button" id="refresh-checks">↻ Run again</button>
+            </div>
+            <div id="bundle-checks"></div>
+          </section>
+          <section class="panel">
+            <div class="panel-heading">
+              <div><h2>Photo observations</h2><p class="helper">What the vision model reports in each photo. Check the results against the photo.</p></div>
+              <button class="button button-primary button-small" id="analyze-photos">Analyze photos</button>
+            </div>
+            <div id="bundle-photos"></div>
+          </section>
+          <section class="panel">
+            <div class="panel-heading"><div><h2>Estimate evidence</h2><p class="helper">"Evidence found" means the part is visible in a photo, not that it is damaged. Check the damage shown beside each photo.</p></div></div>
+            <div id="bundle-links"></div>
+          </section>
         </div>
       </section>
 

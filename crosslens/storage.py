@@ -2,6 +2,7 @@ import json
 import math
 import re
 import sqlite3
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -170,6 +171,32 @@ class Store(
                     updated_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS claim_bundles_conversation_id ON claim_bundles(conversation_id);
+                CREATE TABLE IF NOT EXISTS photo_observations (
+                    id TEXT PRIMARY KEY,
+                    bundle_id TEXT NOT NULL REFERENCES claim_bundles(id) ON DELETE CASCADE,
+                    document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                    image_id TEXT NOT NULL,
+                    part_raw TEXT NOT NULL,
+                    part_normalized TEXT NOT NULL,
+                    visible INTEGER NOT NULL CHECK(visible IN (0, 1)),
+                    damage TEXT NOT NULL CHECK(damage IN ('yes', 'no', 'unclear', 'not_assessed')),
+                    damage_description TEXT,
+                    visibility_limit TEXT,
+                    model_name TEXT NOT NULL,
+                    prompt_version TEXT NOT NULL,
+                    raw_response TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    CHECK(visible = 1 OR damage = 'not_assessed')
+                );
+                CREATE INDEX IF NOT EXISTS photo_observations_bundle_id ON photo_observations(bundle_id);
+                CREATE TABLE IF NOT EXISTS photo_errors (
+                    bundle_id TEXT NOT NULL REFERENCES claim_bundles(id) ON DELETE CASCADE,
+                    document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                    image_id TEXT NOT NULL,
+                    error TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (bundle_id, document_id, image_id)
+                );
                 """
             )
             try:
@@ -342,6 +369,28 @@ class Store(
                 "UPDATE claim_bundles SET updated_at = ? WHERE id = ?", (now, bundle_id)
             )
 
+    def detach_document(self, bundle_id, document_id):
+        now = utc_now()
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE documents SET bundle_id = NULL, updated_at = ? WHERE id = ? AND bundle_id = ?",
+                (now, document_id, bundle_id)
+            )
+            for table in ("photo_observations", "photo_errors"):
+                connection.execute(
+                    f"DELETE FROM {table} WHERE bundle_id = ? AND document_id = ?",
+                    (bundle_id, document_id)
+                )
+            connection.execute(
+                """
+                UPDATE claim_bundles
+                SET selected_policy_document_id = NULLIF(selected_policy_document_id, ?),
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (document_id, now, bundle_id)
+            )
+
     def select_policy(self, bundle_id, document_id):
         with self._connect() as connection:
             connection.execute(
@@ -352,6 +401,74 @@ class Store(
                 """,
                 (document_id, utc_now(), bundle_id)
             )
+
+    def replace_observations(
+        self, bundle_id, document_id, image_id, observations, model_name, prompt_version, raw_response
+    ):
+        now = utc_now()
+        with self._connect() as connection:
+            # The photo may have been removed while the model was running.
+            if not connection.execute(
+                "SELECT 1 FROM documents WHERE id = ? AND bundle_id = ?", (document_id, bundle_id)
+            ).fetchone():
+                raise ValueError("The photo is no longer in this bundle.")
+            for table in ("photo_observations", "photo_errors"):
+                connection.execute(
+                    f"DELETE FROM {table} WHERE bundle_id = ? AND document_id = ? AND image_id = ?",
+                    (bundle_id, document_id, image_id)
+                )
+            connection.executemany(
+                """
+                INSERT INTO photo_observations(
+                    id, bundle_id, document_id, image_id, part_raw, part_normalized, visible,
+                    damage, damage_description, visibility_limit, model_name, prompt_version,
+                    raw_response, created_at
+                ) VALUES (
+                    :id, :bundle_id, :document_id, :image_id, :part_raw, :part_normalized, :visible,
+                    :damage, :damage_description, :visibility_limit, :model_name, :prompt_version,
+                    :raw_response, :created_at
+                )
+                """,
+                [
+                    {
+                        **item,
+                        "id": uuid.uuid4().hex,
+                        "bundle_id": bundle_id,
+                        "document_id": document_id,
+                        "image_id": image_id,
+                        "model_name": model_name,
+                        "prompt_version": prompt_version,
+                        "raw_response": raw_response,
+                        "created_at": now
+                    }
+                    for item in observations
+                ]
+            )
+
+    def save_photo_error(self, bundle_id, document_id, image_id, error):
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT OR REPLACE INTO photo_errors(bundle_id, document_id, image_id, error, created_at)
+                SELECT bundle_id, id, ?, ?, ? FROM documents WHERE id = ? AND bundle_id = ?
+                """,
+                (image_id, error, utc_now(), document_id, bundle_id)
+            )
+
+    def list_photo_errors(self, bundle_id):
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM photo_errors WHERE bundle_id = ?", (bundle_id,)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_observations(self, bundle_id):
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM photo_observations WHERE bundle_id = ? ORDER BY rowid",
+                (bundle_id,)
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def add_chunks(self, document_id, chunks, embeddings=None):
         embeddings = embeddings or {}

@@ -3,6 +3,7 @@ import json
 import logging
 import mimetypes
 import re
+import threading
 from email import policy
 from email.parser import BytesParser
 from http import HTTPStatus
@@ -17,6 +18,8 @@ from .service import CrossLensService, PayloadTooLargeError
 
 WEB_ROOT = PROJECT_ROOT / "web"
 LOGGER = logging.getLogger("crosslens.api")
+PHOTO_JOB = "photo_observations"
+PHOTO_JOB_LOCK = threading.Lock()
 
 
 class CrossLensHandler(BaseHTTPRequestHandler):
@@ -81,11 +84,22 @@ class CrossLensHandler(BaseHTTPRequestHandler):
                 lambda: {"bundles": self.service.list_bundles(bundles_match.group(1))}
             )
 
-        bundle_match = re.fullmatch(r"/api/bundles/([^/]+)(/policies|/review)?", path)
+        bundle_match = re.fullmatch(r"/api/bundles/([^/]+)(/policies|/review|/observations|/evidence-links)?", path)
         if bundle_match:
             bundle_id, suffix = bundle_match.groups()
             if suffix == "/review":
                 return self._respond(lambda: self.service.review_bundle(bundle_id))
+            if suffix == "/observations":
+                def list_observations():
+                    # Look the job up first, so results are never older than its status.
+                    job = DEFAULT_JOB_MANAGER.find_active(PHOTO_JOB, bundle_id)
+                    return {
+                        **self.service.list_observations(bundle_id),
+                        "job": job.to_dict() if job else None
+                    }
+                return self._respond(list_observations)
+            if suffix == "/evidence-links":
+                return self._respond(lambda: self.service.link_evidence(bundle_id))
             if suffix == "/policies":
                 return self._respond(lambda: self.service.list_bundle_policies(bundle_id))
             return self._respond(lambda: {"bundle": self.service.get_bundle(bundle_id)})
@@ -174,6 +188,26 @@ class CrossLensHandler(BaseHTTPRequestHandler):
                     bundles_match.group(1), body.get("name"), body.get("claim_number")
                 )}
             return self._respond(create_bundle, HTTPStatus.CREATED)
+
+        observe_match = re.fullmatch(r"/api/bundles/([^/]+)/observations", path)
+        if observe_match:
+            bundle_id = observe_match.group(1)
+            is_async = parse_qs(urlsplit(self.path).query).get("async", ["false"])[0].casefold()
+            if is_async not in ("true", "1", "yes"):
+                return self._respond(lambda: self.service.observe_photos(bundle_id))
+
+            def start_job():
+                self.service.bundle_images(bundle_id)
+                with PHOTO_JOB_LOCK:
+                    job = DEFAULT_JOB_MANAGER.find_active(PHOTO_JOB, bundle_id)
+                    if job is None:
+                        job = DEFAULT_JOB_MANAGER.submit(
+                            PHOTO_JOB,
+                            lambda cb: self.service.observe_photos(bundle_id, progress_callback=cb),
+                            subject_id=bundle_id
+                        )
+                return {"job": job.to_dict()}
+            return self._respond(start_job, HTTPStatus.ACCEPTED)
 
         attach_match = re.fullmatch(r"/api/bundles/([^/]+)/documents", path)
         if attach_match:
@@ -291,6 +325,12 @@ class CrossLensHandler(BaseHTTPRequestHandler):
                 self.service.delete_bundle(bundle_match.group(1))
                 return {"deleted": True}
             return self._respond(delete_bundle)
+
+        detach_match = re.fullmatch(r"/api/bundles/([^/]+)/documents/([^/]+)", path)
+        if detach_match:
+            return self._respond(
+                lambda: {"bundle": self.service.detach_document(*detach_match.groups())}
+            )
 
         conv_match = re.fullmatch(r"/api/conversations/([^/]+)", path)
         if conv_match:
